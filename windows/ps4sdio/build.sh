@@ -46,16 +46,17 @@ lld-link /nologo /driver /subsystem:native,10.0 /entry:DriverEntry /machine:x64 
   out/ps4sdio.obj out/crt.obj "$LIB/ntoskrnl.lib" "$LIB/hal.lib" "$LIB/wdmsec.lib" "$LIB/ksecdd.lib" "$LIB/BufferOverflowFastFailK.lib" \
   /out:out/ps4sdio.sys
 ls -l out/ps4sdio.sys
-# no section without characteristics may reach a release
-PY=$(command -v python3 || command -v python)
-"$PY" - out/ps4sdio.sys <<'PY'
-import struct, sys
-b = open(sys.argv[1], 'rb').read()
-pe = struct.unpack_from('<I', b, 0x3C)[0]
-n = struct.unpack_from('<H', b, pe + 6)[0]
-sh = pe + 24 + struct.unpack_from('<H', b, pe + 20)[0]
-bad = [b[sh + i * 40:sh + i * 40 + 8].rstrip(b'\0').decode() for i in range(n) if struct.unpack_from('<I', b, sh + i * 40 + 36)[0] == 0]
-print('ps4sdio.sys sections:', ', '.join('%s %08x' % (b[sh + i * 40:sh + i * 40 + 8].rstrip(b'\0').decode(), struct.unpack_from('<I', b, sh + i * 40 + 36)[0]) for i in range(n)))
-if bad:
-    sys.exit('ps4sdio.sys: sections without characteristics: ' + ', '.join(bad))
-PY
+# no section without characteristics may reach a release (od only: the runner has no usable python)
+u() { od -An -t u$2 -j $1 -N $2 out/ps4sdio.sys | tr -d ' '; }
+pe=$(u 60 4); n=$(u $((pe + 6)) 2); sh=$((pe + 24 + $(u $((pe + 20)) 2)))
+bad=
+i=0
+while [ $i -lt $n ]; do
+  e=$((sh + i * 40))
+  name=$(dd if=out/ps4sdio.sys bs=1 skip=$e count=8 2>/dev/null | tr -d '\000')
+  ch=$(u $((e + 36)) 4)
+  printf 'section %-8s %08x\n' "$name" "$ch"
+  [ "$ch" -eq 0 ] && bad="$bad $name"
+  i=$((i + 1))
+done
+[ -z "$bad" ] || { echo "ps4sdio.sys: sections without characteristics:$bad" >&2; exit 1; }
