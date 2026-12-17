@@ -41,9 +41,6 @@ clang-cl /nologo /c /O2 /GS- /kernel -fno-builtin crt.c /Foout/crt.obj
 # No BufferOverflowFastFailK.lib: nothing here uses it (/GS-), and it brought in _guard_c / _guard_d, which
 # lld-link wrote with no characteristics at all; loading the driver then stopped Windows with MEMORY_MANAGEMENT
 # (0x1A, 0x3000, at the _guard_c page).  The check after the link keeps such a section out of a release.
-lld-link wrote them with no
-# characteristics at all (not even readable), and loading the driver stopped Windows with MEMORY_MANAGEMENT
-# (0x1A, 0x3000, at the _guard_c page): they go into .text with the rest of the read-only data.
 lld-link /nologo /driver /subsystem:native,10.0 /entry:DriverEntry /machine:x64 \
   /nodefaultlib /release /merge:.rdata=.text /tsaware:no /section:.text,ERP /section:.data,RWP /section:.pdata,RP /debug /pdb:out/ps4sdio.pdb \
   out/ps4sdio.obj out/crt.obj "$LIB/ntoskrnl.lib" "$LIB/hal.lib" "$LIB/wdmsec.lib" "$LIB/ksecdd.lib" \
