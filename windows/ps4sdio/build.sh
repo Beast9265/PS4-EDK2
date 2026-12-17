@@ -47,13 +47,15 @@ lld-link /nologo /driver /subsystem:native,10.0 /entry:DriverEntry /machine:x64 
   /out:out/ps4sdio.sys
 ls -l out/ps4sdio.sys
 # no section without characteristics may reach a release
-python3 - out/ps4sdio.sys <<'PY'
+PY=$(command -v python3 || command -v python)
+"$PY" - out/ps4sdio.sys <<'PY'
 import struct, sys
 b = open(sys.argv[1], 'rb').read()
 pe = struct.unpack_from('<I', b, 0x3C)[0]
 n = struct.unpack_from('<H', b, pe + 6)[0]
 sh = pe + 24 + struct.unpack_from('<H', b, pe + 20)[0]
 bad = [b[sh + i * 40:sh + i * 40 + 8].rstrip(b'\0').decode() for i in range(n) if struct.unpack_from('<I', b, sh + i * 40 + 36)[0] == 0]
+print('ps4sdio.sys sections:', ', '.join('%s %08x' % (b[sh + i * 40:sh + i * 40 + 8].rstrip(b'\0').decode(), struct.unpack_from('<I', b, sh + i * 40 + 36)[0]) for i in range(n)))
 if bad:
     sys.exit('ps4sdio.sys: sections without characteristics: ' + ', '.join(bad))
 PY
