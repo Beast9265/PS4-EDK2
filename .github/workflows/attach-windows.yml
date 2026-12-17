@@ -1,0 +1,43 @@
+name: attach-windows
+
+# Attach the CKS driver package of an earlier run (kept on the Windows runner in C:\ps4-builds\<run id>)
+# to an existing release.  Started by pushing a tag attach/<release tag>/<run id>, e.g. attach/v0.0.4/49540648447
+# (a tag push runs the workflow from that commit, so this file need not be on the default branch); the job
+# deletes the tag when it is done.
+on:
+  push:
+    tags: ['attach/*/*']
+
+permissions:
+  contents: write
+
+jobs:
+  attach:
+    runs-on: [self-hosted, Windows]
+    steps:
+      - name: Attach PS4-Windows-Drivers-CKS.zip
+        shell: powershell -NoProfile -ExecutionPolicy Bypass -File {0}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $parts = $env:GITHUB_REF_NAME -split '/'
+          $env:TAG = $parts[1]; $env:RUN = $parts[2]
+          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+          if ($env:RUN -notmatch '^\d+$') { throw 'run_id must be a number' }
+          $f = Get-Item "C:\ps4-builds\$env:RUN\PS4-Windows-Drivers-CKS.zip"
+          $sum = "$((Get-FileHash $f.FullName -Algorithm SHA256).Hash.ToLower())  $($f.Name)`n"
+          $s = Join-Path $env:RUNNER_TEMP 'SHA256SUMS-windows-cks'
+          [IO.File]::WriteAllText($s, $sum)
+          $h = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github+json' }
+          $rel = Invoke-RestMethod -Headers $h "https://api.github.com/repos/$env:GITHUB_REPOSITORY/releases/tags/$env:TAG"
+          foreach ($p in $f.FullName, $s) {
+              $name = Split-Path $p -Leaf
+              $old = $rel.assets | Where-Object name -eq $name
+              if ($old) { Invoke-RestMethod -Method Delete -Headers $h $old.url | Out-Null }
+              $u = "https://uploads.github.com/repos/$env:GITHUB_REPOSITORY/releases/$($rel.id)/assets?name=$name"
+              Invoke-RestMethod -Method Post -Headers $h -Uri $u -InFile $p -ContentType 'application/octet-stream' | Out-Null
+              "attached $name"
+          }
+          $sum
+          Invoke-RestMethod -Method Delete -Headers $h "https://api.github.com/repos/$env:GITHUB_REPOSITORY/git/refs/tags/$env:GITHUB_REF_NAME" | Out-Null

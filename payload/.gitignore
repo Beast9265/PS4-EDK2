@@ -1,0 +1,5 @@
+linux/kexec-build/
+linux/kexec-build-uefi/
+linux/payloads/
+lib/*.o
+lib/lib.a

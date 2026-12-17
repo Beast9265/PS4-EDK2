@@ -1,0 +1,42 @@
+# third-party trees / downloads (rebuilt or re-fetched)
+/edk2/
+/kernel/linux/
+/kernel/fw-extract/
+/kernel/out/
+/downloads/
+# build outputs and logs
+build/
+*.log
+.uart_offset*
+# local machine settings
+ps4.env
+__pycache__/
+
+# 42EDK II build outputs / bundled third-party loader
+4edk2/build/
+4edk2/*.pkg
+4edk2/pkg.gp4
+4edk2/eboot.bin
+4edk2/sce_sys/param.sfo
+4edk2/assets/*.bin
+# toolchains and large generated images
+tools/oo/
+kernel/
+.DS_Store
+*.obj
+*.exe
+*.pdb
+*.pub
+out32/
+out64/
+/windows/**/test/
+/windows/tools/enable-remote.*
+/windows/tools/*diag*
+/phase2/
+/usb/
+/4edk2/host/
+/tools/qemu-*/
+/tools/winpe-diag/
+
+# dashboard build output
+/windows/dashboard/target/

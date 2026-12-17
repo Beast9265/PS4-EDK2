@@ -1,0 +1,19 @@
+## @file
+#  RngLib on the firmware TPM's entropy source (Ps4TpmCore only).
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION    = 0x00010005
+  BASE_NAME      = Ps4TpmRngLib
+  FILE_GUID      = d001768d-75b9-4d2d-b930-c043f187a31a
+  MODULE_TYPE    = BASE
+  VERSION_STRING = 1.0
+  LIBRARY_CLASS  = RngLib
+
+[Sources]
+  Ps4TpmRngLib.c
+
+[Packages]
+  MdePkg/MdePkg.dec

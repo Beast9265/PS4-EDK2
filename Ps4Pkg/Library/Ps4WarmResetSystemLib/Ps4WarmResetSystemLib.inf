@@ -1,0 +1,40 @@
+## @file
+#  PS4 ResetSystemLib for ResetSystemRuntimeDxe: OS resets re-enter our
+#  loader (back to UEFI), shutdown powers off via ICC in the loader.
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION    = 0x00010005
+  BASE_NAME      = Ps4WarmResetSystemLib
+  FILE_GUID      = 2b7d4e91-0a3c-4f6e-b8d2-6e1c9a5f3d07
+  MODULE_TYPE    = DXE_RUNTIME_DRIVER
+  VERSION_STRING = 0.1
+  LIBRARY_CLASS  = ResetSystemLib|DXE_RUNTIME_DRIVER
+  CONSTRUCTOR    = Ps4WarmResetSystemLibConstructor
+
+[Sources]
+  Ps4WarmResetSystemLib.c
+
+[Sources.X64]
+  X64/Trampoline.nasm
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  Ps4Pkg/Ps4Pkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  CpuLib
+  DebugLib
+  DxeServicesTableLib
+  HobLib
+  IoLib
+  UefiBootServicesTableLib
+  UefiRuntimeLib
+
+[Guids]
+  gEfiEventVirtualAddressChangeGuid

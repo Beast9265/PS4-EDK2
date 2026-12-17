@@ -1,0 +1,495 @@
+From: the ps4-uefi authors
+Subject: [PATCH 4/4] radv on Liverpool: compute workarounds, GPU window presents through the D3D driver, IB dump
+
+- ACO emits no FLAT memory instructions on Liverpool: they never return on this chip, and every compute
+  dispatch with global access (the HTILE masked clear, buffer fill and copy) hung at the next CS_PARTIAL_FLUSH.
+  With MUBUF addr64 (as on GFX6) HiZ, compute buffer ops and partial thread groups all work (2026-12-03).
+  PS4_FLAT=1, PS4_HIZ=0, PS4_BUFOPS_CPDMA=1, PS4_PARTIAL_TG=0 bring the old ways back.
+- WSI: a CPU-path image is presented on the GPU by bc250d3d_radeonsi.dll (WindowBridgePresentLinear: the image
+  is wrapped by its GPU virtual address, copied into a composition swap chain and flipped). PS4_WSI_BRIDGE=0 for
+  the CPU copy; PS4_WSI_TIMING=1 for timings on stderr.
+- wddm2: BC250_DUMP_IBS=<dir>.
+- 32-bit build: the D3DKMT stubs are stdcall, the D3D driver of a 32-bit process is bc250d3d_radeonsi32.dll.
+---
+diff --git a/src/amd/common/ac_gpu_info.c b/src/amd/common/ac_gpu_info.c
+index 01e321f..20259ba 100644
+--- a/src/amd/common/ac_gpu_info.c
++++ b/src/amd/common/ac_gpu_info.c
+@@ -2539,7 +2539,9 @@ ac_get_compute_resource_limits(const struct radeon_info *info, unsigned waves_pe
+        * size is 64. This has shown some good improvements if # of CUs
+        * per SE is not a multiple of 4.
+        */
+-      if (num_cu_per_se % 4 && waves_per_threadgroup == 1)
++      /* PS4_FORCE_SIMD_DIST=0 leaves the bit off on Liverpool (tried 2026-12-02 for the compute hang: no change). */
++      if (num_cu_per_se % 4 && waves_per_threadgroup == 1 &&
++          !(info->family == CHIP_LIVERPOOL && getenv("PS4_FORCE_SIMD_DIST") && getenv("PS4_FORCE_SIMD_DIST")[0] == '0'))
+          compute_resource_limits |= S_00B854_FORCE_SIMD_DIST(1);
+ 
+       assert(threadgroups_per_cu >= 1 && threadgroups_per_cu <= 8);
+diff --git a/src/amd/compiler/aco_ir.cpp b/src/amd/compiler/aco_ir.cpp
+index 34acf6f..7423b21 100644
+--- a/src/amd/compiler/aco_ir.cpp
++++ b/src/amd/compiler/aco_ir.cpp
+@@ -122,6 +122,9 @@ init_program(Program* program, Stage stage, const struct aco_shader_info* info,
+    program->dev.has_mad32 = options->compiler_info->has_mad32;
+ 
+    program->dev.has_desc_resource_level = options->compiler_info->has_desc_resource_level;
++   /* PS4_FLAT=1 brings the FLAT instructions back, to look at the hang. */
++   program->dev.no_flat_addressing =
++      options->family == CHIP_LIVERPOOL && !(getenv("PS4_FLAT") && getenv("PS4_FLAT")[0] == '1');
+ 
+    if (program->gfx_level >= GFX12) {
+       program->dev.scratch_global_offset_min = -8388608;
+diff --git a/src/amd/compiler/aco_ir.h b/src/amd/compiler/aco_ir.h
+index 1af4e21..63a3d6c 100644
+--- a/src/amd/compiler/aco_ir.h
++++ b/src/amd/compiler/aco_ir.h
+@@ -2306,6 +2306,9 @@ struct DeviceInfo {
+    bool has_point_sample_accel = false;
+    bool has_gfx6_mrt_export_bug = false;
+    bool has_desc_resource_level = false;
++   /* PS4 (Liverpool): a FLAT memory instruction never returns on this chip (the wave stays in the shader, the
++    * dispatch never ends). Global addresses go through MUBUF with a 64 bit address, as on GFX6. */
++   bool no_flat_addressing = false;
+ 
+    int32_t scratch_global_offset_min;
+    int32_t scratch_global_offset_max;
+diff --git a/src/amd/compiler/instruction_selection/aco_select_nir_intrinsics.cpp b/src/amd/compiler/instruction_selection/aco_select_nir_intrinsics.cpp
+index 268515b..5552c5d 100644
+--- a/src/amd/compiler/instruction_selection/aco_select_nir_intrinsics.cpp
++++ b/src/amd/compiler/instruction_selection/aco_select_nir_intrinsics.cpp
+@@ -798,7 +798,8 @@ lower_global_address(isel_context* ctx, Builder& bld, uint32_t payload_size, uin
+          offset_src = nullptr;
+       }
+ 
+-      if (bld.program->gfx_level >= GFX7 && address.type() == RegType::vgpr)
++      if (bld.program->gfx_level >= GFX7 && address.type() == RegType::vgpr &&
++          !bld.program->dev.no_flat_addressing)
+          format = Format::FLAT;
+    }
+ 
+@@ -832,8 +833,8 @@ lower_global_address(isel_context* ctx, Builder& bld, uint32_t payload_size, uin
+       if (offset.id() && (address.type() == RegType::vgpr
+                              ? offset.type() != RegType::sgpr
+                              : add_might_overflow(ctx, offset_src, const_offset + payload_size))) {
+-         if (offset.type() == RegType::vgpr && bld.program->gfx_level > GFX6) {
+-            assert(address.type() == RegType::sgpr);
++         if (offset.type() == RegType::vgpr && bld.program->gfx_level > GFX6 &&
++             address.type() == RegType::sgpr) {
+             address = add64_const64(bld, address, const_offset);
+             const_offset = 0;
+          } else {
+@@ -919,7 +920,8 @@ global_load_callback(Builder& bld, const LoadEmitInfo& info, unsigned bytes_need
+    RegClass rc = RegClass::get(RegType::vgpr, bytes_size);
+    Temp val = rc == info.dst.regClass() ? info.dst : bld.tmp(rc);
+    if (format == Format::MUBUF) {
+-      assert(bld.program->gfx_level == GFX6 || addr.type() != RegType::vgpr);
++      assert(bld.program->gfx_level == GFX6 || bld.program->dev.no_flat_addressing ||
++             addr.type() != RegType::vgpr);
+ 
+       aco_ptr<Instruction> mubuf{
+          create_instruction(mubuf_op, Format::MUBUF, 3 + 2 * info.disable_wqm, 1)};
+@@ -2507,7 +2509,8 @@ visit_store_global(isel_context* ctx, nir_intrinsic_instr* instr)
+          init_disable_wqm(bld, flat->flatlike(), true);
+          ctx->block->instructions.emplace_back(std::move(flat));
+       } else {
+-         assert(ctx->options->gfx_level == GFX6 || write_address.type() != RegType::vgpr);
++         assert(ctx->options->gfx_level == GFX6 || ctx->program->dev.no_flat_addressing ||
++                write_address.type() != RegType::vgpr);
+ 
+          aco_opcode op = get_buffer_store_op(write_datas[i].bytes());
+ 
+@@ -2650,7 +2653,8 @@ visit_global_atomic(isel_context* ctx, nir_intrinsic_instr* instr)
+       init_disable_wqm(bld, flat->flatlike(), true);
+       ctx->block->instructions.emplace_back(std::move(flat));
+    } else {
+-      assert(ctx->options->gfx_level == GFX6 || addr.type() != RegType::vgpr);
++      assert(ctx->options->gfx_level == GFX6 || ctx->program->dev.no_flat_addressing ||
++             addr.type() != RegType::vgpr);
+ 
+       UNUSED aco_opcode image_op;
+       translate_buffer_image_atomic_op(nir_op, &op32, &op64, &image_op);
+diff --git a/src/amd/vulkan/meta/radv_meta_buffer.c b/src/amd/vulkan/meta/radv_meta_buffer.c
+index 952e2e0..087aed4 100644
+--- a/src/amd/vulkan/meta/radv_meta_buffer.c
++++ b/src/amd/vulkan/meta/radv_meta_buffer.c
+@@ -237,6 +237,11 @@ radv_prefer_compute_or_cp_dma(const struct radv_device *device, uint64_t size, V
+    const struct radv_physical_device *pdev = radv_device_physical(device);
+    bool use_compute = size >= RADV_BUFFER_OPS_CS_THRESHOLD;
+ 
++   /* PS4 (Liverpool): PS4_BUFOPS_CPDMA=1 does buffer fills and copies by CP DMA. They hung as compute
++    * shaders until ACO stopped emitting FLAT memory instructions on this chip (aco_ir.cpp, 2026-12-03). */
++   if (pdev->info.family == CHIP_LIVERPOOL && getenv("PS4_BUFOPS_CPDMA") && getenv("PS4_BUFOPS_CPDMA")[0] == '1')
++      use_compute = false;
++
+    if (pdev->info.gfx_level >= GFX10 && pdev->info.has_dedicated_vram) {
+       if (!(src_copy_flags & VK_ADDRESS_COPY_DEVICE_LOCAL_BIT_KHR) ||
+           !(dst_copy_flags & VK_ADDRESS_COPY_DEVICE_LOCAL_BIT_KHR)) {
+diff --git a/src/amd/vulkan/radv_cmd_buffer.c b/src/amd/vulkan/radv_cmd_buffer.c
+index ebcd41b..a43490b 100644
+--- a/src/amd/vulkan/radv_cmd_buffer.c
++++ b/src/amd/vulkan/radv_cmd_buffer.c
+@@ -15201,7 +15201,30 @@ radv_emit_dispatch_packets(struct radv_cmd_buffer *cmd_buffer, const struct radv
+       unsigned blocks[3] = {info->blocks[0], info->blocks[1], info->blocks[2]};
+       unsigned offsets[3] = {info->offsets[0], info->offsets[1], info->offsets[2]};
+ 
+-      if (info->unaligned) {
++      /* PS4 (Liverpool): a dispatch with PARTIAL_TG_EN does not end on this chip when the partial thread group is
++       * a whole block (the buffer fill of 0x27f0 bytes hung the CP at the next CS_PARTIAL_FLUSH, 2026-12-02) and
++       * loses the tail of the range otherwise (the same shape of dispatch in radeonsi's buffer copy). So here an
++       * unaligned grid runs as whole thread groups: the threads past the end address texels or bytes outside the
++       * bound image or buffer range, which the hardware drops. PS4_PARTIAL_TG=1 emits the partial groups again. */
++      static int liverpool_partial_tg = -1;
++      if (liverpool_partial_tg < 0) {
++         const char *e = getenv("PS4_PARTIAL_TG");
++         liverpool_partial_tg = !(e && e[0] == '0'); /* on: the hangs were FLAT (aco_ir.cpp), not the CP */
++      }
++      const bool whole_groups = info->unaligned && pdev->info.family == CHIP_LIVERPOOL && !liverpool_partial_tg;
++
++      if (whole_groups) {
++         for (unsigned i = 0; i < 3; ++i) {
++            blocks[i] = DIV_ROUND_UP(blocks[i], cs_block_size[i]);
++            offsets[i] /= cs_block_size[i];
++         }
++         radeon_begin(cs);
++         radeon_set_sh_reg_seq(R_00B81C_COMPUTE_NUM_THREAD_X, 3);
++         radeon_emit(S_00B81C_NUM_THREAD_FULL_GFX6(cs_block_size[0]));
++         radeon_emit(S_00B820_NUM_THREAD_FULL_GFX6(cs_block_size[1]));
++         radeon_emit(S_00B824_NUM_THREAD_FULL(cs_block_size[2]));
++         radeon_end();
++      } else if (info->unaligned) {
+          unsigned remainder[3];
+ 
+          /* If aligned, these should be an entire block size,
+diff --git a/src/amd/vulkan/radv_physical_device.c b/src/amd/vulkan/radv_physical_device.c
+index 5f4cd56..b819718 100644
+--- a/src/amd/vulkan/radv_physical_device.c
++++ b/src/amd/vulkan/radv_physical_device.c
+@@ -2823,6 +2823,14 @@ radv_physical_device_try_create(struct radv_instance *instance, drmDevicePtr drm
+    pdev->force_64_byte_sampled_image = !pdev->use_fmask && pdev->drirc.debug.force_64_byte_sampled_image;
+ 
+    pdev->use_hiz = !(RADV_DEBUG(instance, NO_HIZ));
++   /* PS4 (Liverpool): the HTILE masked clear (a compute shader with global loads and stores) never ended on
++    * this chip while ACO emitted FLAT instructions for it; with MUBUF it does (aco_ir.cpp, 2026-12-03).
++    * PS4_HIZ=0 turns HiZ off. */
++   if (pdev->info.family == CHIP_LIVERPOOL) {
++      const char *e = getenv("PS4_HIZ");
++      if (e && e[0] == '0')
++         pdev->use_hiz = false;
++   }
+ 
+    if (pdev->info.gfx_level == GFX12) {
+       const char *gfx12_hiz_wa_str = pdev->drirc.performance.gfx12_hiz_wa;
+diff --git a/src/amd/vulkan/winsys/wddm2/radv_wddm2_caps.c b/src/amd/vulkan/winsys/wddm2/radv_wddm2_caps.c
+index 7216f1f..e975d71 100644
+--- a/src/amd/vulkan/winsys/wddm2/radv_wddm2_caps.c
++++ b/src/amd/vulkan/winsys/wddm2/radv_wddm2_caps.c
+@@ -154,6 +154,11 @@ radv_wddm2_caps_parse(const uint8_t *blob, size_t blob_size, bool compiler_compa
+    info->has_vm_always_valid = true;
+    info->has_timeline_syncobj = true;
+    info->spi_cu_en = ~0u;
++   /* PS4 (Liverpool): PS4_CU_EN=<hex> is the compute unit mask of COMPUTE_STATIC_THREAD_MGMT and the SPI CU
++    * enables, to try the mask the kernel driver reads from the fuses (0x3EF: ten CUs a shader engine, CU 4
++    * inactive) against the all-ones default. */
++   if (info->family == CHIP_LIVERPOOL && getenv("PS4_CU_EN"))
++      info->spi_cu_en = (uint32_t)strtoul(getenv("PS4_CU_EN"), NULL, 16);
+    info->pcie_gen = dev->pcie_gen;
+    info->pcie_num_lanes = dev->pcie_num_lanes;
+    info->max_gflops = (info->gfx_level >= GFX11 ? 256 : 128) * info->num_cu * info->max_gpu_freq_mhz / 1000;
+diff --git a/src/amd/vulkan/winsys/wddm2/radv_wddm2_cs.c b/src/amd/vulkan/winsys/wddm2/radv_wddm2_cs.c
+index 4be9df9..9bfbd86 100644
+--- a/src/amd/vulkan/winsys/wddm2/radv_wddm2_cs.c
++++ b/src/amd/vulkan/winsys/wddm2/radv_wddm2_cs.c
+@@ -906,6 +906,39 @@ radv_wddm2_bc250_submit(struct radv_wddm2_ctx *ctx, struct radv_wddm2_queue *que
+       }
+    }
+ 
++   /* BC250_DUMP_IBS=<directory>: every IB as it goes to the kernel, one file a submission
++    * (ib-<pid>-<n>-<va>.bin, raw dwords), written and closed before the submit. After a hang the
++    * newest files are what the CP was given; the KMD's hang line names the IB by its address. */
++   {
++      static const char *dump_dir;
++      static int dump_checked;
++      static unsigned dump_count;
++      if (!dump_checked) {
++         dump_dir = getenv("BC250_DUMP_IBS");
++         dump_checked = 1;
++      }
++      if (dump_dir && dump_dir[0]) {
++         const uint8_t *src = NULL;
++         if (n == 1 && ibs[0].bo) {
++            uint8_t *m = ws->base.buffer_map(&ws->base, ibs[0].bo, false, NULL);
++            if (m)
++               src = m + (ibs[0].va - ibs[0].bo->va);
++         } else if (n > 1) {
++            src = queue->bc250_gather_map;
++         }
++         if (src) {
++            char path[512];
++            snprintf(path, sizeof(path), "%s\\ib-%lu-%06u-%" PRIx64 ".bin", dump_dir,
++                     (unsigned long)GetCurrentProcessId(), dump_count++, va);
++            FILE *f = fopen(path, "wb");
++            if (f) {
++               fwrite(src, 1, bytes, f);
++               fclose(f);
++            }
++         }
++      }
++   }
++
+    memset(&blob, 0, sizeof(blob));
+    _Static_assert(offsetof(struct bc250_submit_blob, ib) == 40, "BC2S prefix is 40 bytes");
+    _Static_assert(sizeof(struct bc250_ib_blob) == 32, "BC2S ib is 32 bytes");
+@@ -1043,8 +1076,15 @@ radv_wddm2_cs_submit(struct radeon_winsys_ctx *_ctx,
+       if (ctx->ws->bc250_trace_submits || pending_value == 0)
+          fprintf(stderr, "bc250: progress before submit previous=%" PRIu64 " observed=%" PRIu64
+                          " waits=%u signals=%u\n", pending_value, observed, wait_count, signal_count);
+-      if (pending_value && !vk_wddm2_fence_wait(ctx->ws->device_h, &queue->bc250_progress))
+-         return VK_ERROR_DEVICE_LOST;
++      {
++         const ULONGLONG w0 = GetTickCount64();
++         if (pending_value && !vk_wddm2_fence_wait(ctx->ws->device_h, &queue->bc250_progress))
++            return VK_ERROR_DEVICE_LOST;
++         const ULONGLONG wms = GetTickCount64() - w0;
++         if (wms > 200)
++            fprintf(stderr, "bc250: the previous submit of this queue took %llu ms to retire (fence %" PRIu64 ")\n",
++                    wms, pending_value);
++      }
+       status = radv_wddm2_bc250_submit(ctx, queue, submit);
+       if (!NT_SUCCESS(status)) {
+          fprintf(stderr, "bc250: native submit failed NTSTATUS=0x%X cs_count=%u\n", status, submit->cs_count);
+diff --git a/src/amd/vulkan/winsys/wddm2/radv_wddm2_wsi.c b/src/amd/vulkan/winsys/wddm2/radv_wddm2_wsi.c
+index 2419fde..f49e68f 100644
+--- a/src/amd/vulkan/winsys/wddm2/radv_wddm2_wsi.c
++++ b/src/amd/vulkan/winsys/wddm2/radv_wddm2_wsi.c
+@@ -29,6 +29,8 @@
+ #include <directx/d3d12.h>
+ 
+ #include "radv_device.h"
++#include "radv_device_memory.h"
++#include "radv_buffer.h"
+ #include "vk_dxgi.h"
+ #include "wsi_common.h"
+ 
+@@ -61,6 +63,14 @@ radv_wddm2_wsi_get_d3d12_command_queue(VkDevice _device)
+    return ws->wsi.d3d12_queue;
+ }
+ 
++/* The GPU virtual address of a memory object's buffer (0: none), for wsi_common_win32.cpp's bridge present. */
++static uint64_t
++radv_wddm2_wsi_get_memory_va(VkDevice _device, VkDeviceMemory _memory)
++{
++   VK_FROM_HANDLE(radv_device_memory, memory, _memory);
++   return memory && memory->bo ? radv_buffer_get_va(memory->bo) + 0 : 0;
++}
++
+ static bool
+ radv_wddm2_wsi_needs_blits(VkDevice _device)
+ {
+@@ -73,6 +83,7 @@ radv_wddm2_wsi_init(struct radeon_winsys *ws, struct wsi_device *wsi)
+    if (radv_wddm2_winsys(ws)->bc250) {
+       wsi->sw = true;
+       wsi->blit = NULL;
++      wsi->win32.get_memory_va = radv_wddm2_wsi_get_memory_va;
+       return;
+    }
+    wsi->win32.get_d3d12_device = radv_wddm2_wsi_get_d3d12_device;
+diff --git a/src/vulkan/util/vk_wddm2_dispatch_table_gen.py b/src/vulkan/util/vk_wddm2_dispatch_table_gen.py
+index c71e410..dcd5b81 100644
+--- a/src/vulkan/util/vk_wddm2_dispatch_table_gen.py
++++ b/src/vulkan/util/vk_wddm2_dispatch_table_gen.py
+@@ -136,7 +136,7 @@ ${e[1]}
+ </%def>
+ 
+ % for e in entrypoints:
+-static NTSTATUS
++static NTSTATUS APIENTRY
+ ${e[0]}_not_supported(${arg(e)})
+ {
+   fprintf(stderr, "D3DKMT${e[0]} is not supported\\n");
+diff --git a/src/vulkan/wsi/wsi_common.h b/src/vulkan/wsi/wsi_common.h
+index 7dc6417..3fec6fe 100644
+--- a/src/vulkan/wsi/wsi_common.h
++++ b/src/vulkan/wsi/wsi_common.h
+@@ -148,6 +148,9 @@ struct wsi_device {
+       VkResult (*create_image_memory)(VkDevice device, void *resource,
+                                       const VkAllocationCallbacks *alloc,
+                                       VkDeviceMemory *out);
++      /* PS4 (wddm2 on Liverpool): the GPU virtual address of a device memory, for the present of a CPU-path
++       * image through the D3D driver's window bridge (wsi_common_win32.cpp). NULL: no such present. */
++      uint64_t (*get_memory_va)(VkDevice device, VkDeviceMemory memory);
+    } win32;
+ 
+    struct {
+diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win32.cpp
+index fe3c778..8cd5e2a 100644
+--- a/src/vulkan/wsi/wsi_common_win32.cpp
++++ b/src/vulkan/wsi/wsi_common_win32.cpp
+@@ -50,6 +50,23 @@
+ 
+ struct wsi_win32;
+ 
++/* PS4_WSI_TIMING=1: every WSI entry that took 100 ms or more, and the first 12 of each, on stderr. */
++struct wsi_win32_timed {
++   const char *what;
++   ULONGLONG t0;
++   wsi_win32_timed(const char *w) : what(w), t0(GetTickCount64()) {}
++   ~wsi_win32_timed()
++   {
++      static int on = -1;
++      static unsigned count;
++      if (on < 0)
++         on = getenv("PS4_WSI_TIMING") != NULL;
++      const ULONGLONG ms = GetTickCount64() - t0;
++      if (on && (ms >= 100 || count++ < 36))
++         fprintf(stderr, "wsi: [%llu] %s: %llu ms\n", t0 % 100000, what, ms);
++   }
++};
++
+ struct wsi_win32 {
+    struct wsi_interface                     base;
+ 
+@@ -975,6 +992,7 @@ wsi_win32_acquire_next_image(struct wsi_swapchain *drv_chain,
+                              const VkAcquireNextImageInfoKHR *info,
+                              uint32_t *image_index)
+ {
++   wsi_win32_timed timed("acquire_next_image");
+    struct wsi_win32_swapchain *chain =
+       (struct wsi_win32_swapchain *)drv_chain;
+ 
+@@ -1070,6 +1088,7 @@ static VkResult
+ wsi_win32_wait_for_present(struct wsi_swapchain *base,
+                            uint64_t present_id, uint64_t timeout)
+ {
++   wsi_win32_timed timed("wait_for_present");
+    struct wsi_win32_swapchain *chain = (struct wsi_win32_swapchain *)base;
+    const uint64_t deadline = os_time_get_absolute_timeout(timeout);
+    struct timespec abs_time;
+@@ -1111,12 +1130,105 @@ wsi_win32_wait_for_present(struct wsi_swapchain *base,
+    return result;
+ }
+ 
++/* PS4: a CPU-path image is presented on the GPU instead when the D3D driver of this adapter (radeonsi d3d10umd,
++ * bc250d3d_radeonsi.dll) can take it: that driver wraps the image's memory by its GPU virtual address (the
++ * address space is the process's), copies it on the GPU into a composition swap chain bound to the window and
++ * flips. No CPU copy, no BitBlt. The D3D driver gets into the process by one device made through Microsoft's
++ * d3d11.dll, loaded by its full path because the process may carry its own (DXVK). Any failure: the CPU path. */
++typedef long (*wsi_win32_bridge_fn)(void *, unsigned long long, unsigned, unsigned, unsigned, unsigned, unsigned);
++
++static wsi_win32_bridge_fn
++wsi_win32_bridge(void)
++{
++   static wsi_win32_bridge_fn fn;
++   static bool tried;
++   if (tried)
++      return fn;
++   tried = true;
++   if (getenv("PS4_WSI_BRIDGE") && getenv("PS4_WSI_BRIDGE")[0] == '0')
++      return NULL;
++   /* The driver DLL next to this one (the driver store holds both; the D3D runtime loads the same file from
++    * there, so the process has one copy of it), else one that is already in the process. */
++#ifdef _WIN64
++#define PS4_UMD_DLL "bc250d3d_radeonsi.dll"
++#else
++#define PS4_UMD_DLL "bc250d3d_radeonsi32.dll" /* the UMD of 32-bit processes (UserModeDriverNameWow) */
++#endif
++   HMODULE umd = GetModuleHandleA(PS4_UMD_DLL);
++   if (!umd) {
++      char path[MAX_PATH + 32];
++      HMODULE self = NULL;
++      if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
++                             (LPCSTR)(void *)&wsi_win32_bridge, &self) &&
++          GetModuleFileNameA(self, path, MAX_PATH)) {
++         char *slash = strrchr(path, '\\');
++         if (slash) {
++            strcpy(slash + 1, PS4_UMD_DLL);
++            umd = LoadLibraryExA(path, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
++         }
++      }
++   }
++   fn = umd ? (wsi_win32_bridge_fn)(void *)GetProcAddress(umd, "WindowBridgePresentLinear") : NULL;
++   fprintf(stderr, "wsi: window bridge %s\n", fn ? "found: presents stay on the GPU" : "not available: CPU presents");
++   return fn;
++}
++
++static bool
++wsi_win32_present_by_bridge(struct wsi_win32_swapchain *chain, struct wsi_win32_image *image)
++{
++   const struct wsi_device *wsi = chain->wsi->wsi;
++   static bool failed;
++   unsigned format;
++
++   if (failed || !wsi->win32.get_memory_va)
++      return false;
++   switch (chain->format) {
++   case VK_FORMAT_B8G8R8A8_UNORM:
++   case VK_FORMAT_B8G8R8A8_SRGB:
++      format = 0;
++      break;
++   case VK_FORMAT_R8G8B8A8_UNORM:
++   case VK_FORMAT_R8G8B8A8_SRGB:
++      format = 1;
++      break;
++   default:
++      return false;
++   }
++   const ULONGLONG l0 = GetTickCount64();
++   wsi_win32_bridge_fn bridge = wsi_win32_bridge();
++   if (getenv("PS4_WSI_TIMING") && GetTickCount64() - l0 >= 100)
++      fprintf(stderr, "wsi: finding the bridge took %llu ms\n", GetTickCount64() - l0);
++   if (!bridge)
++      return false;
++   /* The memory that cpu_map maps: the blit buffer when the image is copied into one, else the image's own. */
++   VkDeviceMemory memory = image->base.blit.memory != VK_NULL_HANDLE ? image->base.blit.memory : image->base.memory;
++   const uint64_t va = wsi->win32.get_memory_va(chain->base.device, memory);
++   if (!va)
++      return false;
++   static ULONGLONG last_present;
++   static unsigned presents;
++   const ULONGLONG b0 = GetTickCount64();
++   const long hr = bridge(chain->wnd, va, chain->extent.width, chain->extent.height, image->base.row_pitches[0],
++                          format, chain->base.present_mode == VK_PRESENT_MODE_FIFO_KHR ? 1 : 0);
++   if (getenv("PS4_WSI_TIMING") && presents++ < 8)
++      fprintf(stderr, "wsi: bridge present %u: %llu ms since the last one returned, %llu ms in the bridge\n", presents,
++              last_present ? b0 - last_present : 0ull, GetTickCount64() - b0);
++   last_present = GetTickCount64();
++   if (hr < 0) {
++      failed = true;
++      fprintf(stderr, "wsi: window bridge present %08lx: CPU presents from now on\n", (unsigned long)hr);
++      return false;
++   }
++   return true;
++}
++
+ static VkResult
+ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
+                         uint32_t image_index,
+                         uint64_t present_id,
+                         const VkPresentRegionKHR *damage)
+ {
++   wsi_win32_timed timed("queue_present");
+    struct wsi_win32_swapchain *chain = (struct wsi_win32_swapchain *) drv_chain;
+    assert(image_index < chain->base.image_count);
+    struct wsi_win32_image *image = &chain->images[image_index];
+@@ -1142,6 +1254,21 @@ wsi_win32_queue_present(struct wsi_swapchain *drv_chain,
+       return wsi_win32_complete_present(chain, present_id, result);
+    }
+ 
++   {
++      const ULONGLONG q0 = GetTickCount64();
++      const bool bridged = wsi_win32_present_by_bridge(chain, image);
++      const ULONGLONG q1 = GetTickCount64();
++      if (bridged) {
++         wsi_win32_set_image_idle(chain, image);
++         const ULONGLONG q2 = GetTickCount64();
++         VkResult r = wsi_win32_complete_present(chain, present_id, VK_SUCCESS);
++         if (getenv("PS4_WSI_TIMING") && GetTickCount64() - q0 >= 100)
++            fprintf(stderr, "wsi: queue_present steps: client rect %llu, bridge %llu, idle %llu, complete %llu ms\n",
++                    q0 - timed.t0, q1 - q0, q2 - q1, GetTickCount64() - q2);
++         return r;
++      }
++   }
++
+    const uint8_t *ptr = (const uint8_t *)image->base.cpu_map;
+    uint8_t *dptr = (uint8_t *)image->sw.ppvBits;
+    for (unsigned h = 0; h < chain->extent.height; h++) {

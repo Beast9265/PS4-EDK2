@@ -1,0 +1,28 @@
+## @file
+#  PS4 (Sony PlayStation 4, Belize southbridge) platform support package.
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  DEC_SPECIFICATION = 0x00010005
+  PACKAGE_NAME      = Ps4Pkg
+  PACKAGE_GUID      = 9d1c7d2e-5a43-4f0e-b6a1-4e7a2c1f0b9d
+  PACKAGE_VERSION   = 0.1
+
+[Includes]
+  Include
+  Include/AtomBios
+
+[LibraryClasses]
+  ##  @libraryclass  ICC mailbox to the PS4 system controller (via the southbridge)
+  Ps4IccLib|Include/Library/Ps4IccLib.h
+  ##  @libraryclass  MN864729 DP->HDMI bridge I2C command queue (over ICC)
+  Mn864729Lib|Include/Library/Mn864729Lib.h
+  ##  @libraryclass  AES-128-XTS of the PS4 internal drive (AES-NI)
+  Ps4XtsLib|Include/Library/Ps4XtsLib.h
+  ##  @libraryclass  amdgpu ATOM BIOS command table interpreter
+  AtomBiosLib|Include/AtomBios/atom.h
+  ##  @libraryclass  PS4 platform settings (ps4setup.nv, Ps4SetupApp)
+  Ps4ConfigLib|Include/Library/Ps4ConfigLib.h
+  Ps4FanLib|Include/Library/Ps4FanLib.h

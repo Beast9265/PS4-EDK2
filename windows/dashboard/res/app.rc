@@ -1,0 +1,26 @@
+1 ICON "app.ico"
+
+1 24 "app.manifest"
+
+1 VERSIONINFO
+FILEVERSION 0,1,0,0
+PRODUCTVERSION 0,1,0,0
+FILEOS 0x40004L          // VOS_NT_WINDOWS32 (no winver.h: needs no SDK headers)
+FILETYPE 0x1L            // VFT_APP
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904b0"
+    BEGIN
+      VALUE "FileDescription", "42EDK II Dashboard"
+      VALUE "FileVersion", "0.1.0"
+      VALUE "ProductName", "42EDK II Dashboard"
+      VALUE "ProductVersion", "0.1.0"
+      VALUE "OriginalFilename", "ps4-dashboard.exe"
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END

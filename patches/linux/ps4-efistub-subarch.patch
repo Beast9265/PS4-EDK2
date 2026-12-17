@@ -1,0 +1,36 @@
+diff --git a/drivers/firmware/efi/libstub/x86-stub.c b/drivers/firmware/efi/libstub/x86-stub.c
+index cef32e2c8..56724528b 100644
+--- a/drivers/firmware/efi/libstub/x86-stub.c
++++ b/drivers/firmware/efi/libstub/x86-stub.c
+@@ -474,8 +474,31 @@ static efi_char16_t *efistub_fw_vendor(void)
+ 
+ static const efi_char16_t apple[] = L"Apple";
+ 
++#ifdef CONFIG_X86_PS4
++/*
++ * ps4-uefi: when booted by our UEFI firmware (instead of the kexec loader)
++ * nobody sets hardware_subarch, so detect the PS4 APU GPU (Liverpool /
++ * Gladius, 1002:992x at 00:01.0) through legacy PCI config space and
++ * select the PS4 subarch so x86_ps4_early_setup() runs.
++ */
++static void ps4_detect_subarch(struct boot_params *boot_params)
++{
++	u32 id;
++
++	outl(0x80000000u | (1 << 11), 0xcf8);	/* 00:01.0, offset 0 */
++	id = inl(0xcfc);
++	if ((id & 0xffff) == 0x1002 && ((id >> 16) & 0xfff0) == 0x9920) {
++		boot_params->hdr.hardware_subarch = X86_SUBARCH_PS4;
++		efi_info("PS4 detected (GPU %04x), using the PS4 subarch\n", id >> 16);
++	}
++}
++#endif
++
+ static void setup_quirks(struct boot_params *boot_params)
+ {
++#ifdef CONFIG_X86_PS4
++	ps4_detect_subarch(boot_params);
++#endif
+ 	if (!memcmp(efistub_fw_vendor(), apple, sizeof(apple))) {
+ 		if (IS_ENABLED(CONFIG_APPLE_PROPERTIES))
+ 			retrieve_apple_device_properties(boot_params);

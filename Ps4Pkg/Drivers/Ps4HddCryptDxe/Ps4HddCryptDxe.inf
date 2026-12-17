@@ -1,0 +1,32 @@
+[Defines]
+  INF_VERSION    = 0x00010005
+  BASE_NAME      = Ps4HddCryptDxe
+  FILE_GUID      = a4c7e2d9-18b3-4f65-9d0e-57b1c83a6f24
+  MODULE_TYPE    = UEFI_DRIVER
+  VERSION_STRING = 1.0
+  ENTRY_POINT    = Ps4HddCryptDxeEntry
+
+[Sources]
+  Ps4HddCryptDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  Ps4Pkg/Ps4Pkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  DebugLib
+  DevicePathLib
+  HobLib
+  MemoryAllocationLib
+  Ps4XtsLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+  UefiLib
+
+[Protocols]
+  gEfiBlockIoProtocolGuid
+  gEfiDiskIoProtocolGuid
+  gEfiDevicePathProtocolGuid
+  gEfiPartitionInfoProtocolGuid

@@ -1,0 +1,17 @@
+# Colours of the Windows, Linux (Tux) and Apple logos, used by tools/mkicon_gradient.py.
+# Only the colours are used; no logo shape is drawn.  hex  source / element
+# Windows (four-pane flag, Microsoft 2012 palette)
+F25022  Windows XP-10 flag, red pane
+7FBA00  Windows XP-10 flag, green pane
+00A4EF  Windows XP-10 flag, blue pane
+FFB900  Windows XP-10 flag, yellow pane
+0078D6  Windows 8/10 logo, flat blue
+0067C0  Windows 11 accent blue
+# Linux (Tux, Larry Ewing 1996)
+000000  Tux body, black
+FFFFFF  Tux belly, white
+FFCC00  Tux beak and feet, yellow
+F4A400  Tux beak and feet, orange shade
+# Apple (current monochrome logo; the 1977-1998 rainbow is not used)
+A2AAAD  logo, silver
+555555  logo, space grey

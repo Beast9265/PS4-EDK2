@@ -1,0 +1,49 @@
+/** @file
+  FADT for PS4: ACPI 6.5 hardware-reduced profile.
+
+  Orbis' FADT describes PM1/GPE blocks at I/O 0x1000 and SCI on IRQ 9,
+  but there is no IOAPIC to deliver it (every device interrupt on the
+  PS4 is an MSI) and Linux already fails to start the ACPI interpreter
+  on it.  Hardware-reduced ACPI needs none of those blocks; reset and
+  shutdown go through the UEFI ResetSystem() runtime service (ICC).
+
+  SPDX-License-Identifier: BSD-2-Clause-Patent
+**/
+#include "Platform.h"
+
+EFI_ACPI_6_5_FIXED_ACPI_DESCRIPTION_TABLE  Fadt = {
+  PS4_ACPI_HEADER (
+    EFI_ACPI_6_5_FIXED_ACPI_DESCRIPTION_TABLE_SIGNATURE,
+    EFI_ACPI_6_5_FIXED_ACPI_DESCRIPTION_TABLE,
+    EFI_ACPI_6_5_FIXED_ACPI_DESCRIPTION_TABLE_REVISION,
+    SIGNATURE_64 ('P','S','4','F','A','C','P',' ')
+    ),
+  0,                                   // FirmwareCtrl (no FACS needed)
+  0,                                   // Dsdt (filled by AcpiTableDxe)
+  0,                                   // Reserved0
+  EFI_ACPI_6_5_PM_PROFILE_DESKTOP,     // PreferredPmProfile
+  0,                                   // SciInt
+  0,                                   // SmiCmd
+  0, 0, 0, 0,                          // AcpiEnable/Disable, S4BiosReq, PstateCnt
+  0, 0, 0, 0, 0, 0, 0, 0,              // PM1a/b evt, cnt, PM2, PM timer, GPE0/1
+  0, 0, 0, 0, 0, 0, 0,                 // lengths, Gpe1Base
+  0,                                   // CstCnt
+  0, 0,                                // PLvl2Lat, PLvl3Lat
+  0, 0, 0, 0,                          // FlushSize/Stride, DutyOffset/Width
+  0, 0, 0,                             // DayAlrm, MonAlrm, Century
+  EFI_ACPI_6_5_VGA_NOT_PRESENT | EFI_ACPI_6_5_PCIE_ASPM_CONTROLS | EFI_ACPI_6_5_CMOS_RTC_NOT_PRESENT,
+  0,                                   // Reserved1
+  EFI_ACPI_6_5_HW_REDUCED_ACPI | EFI_ACPI_6_5_TMR_VAL_EXT | EFI_ACPI_6_5_PWR_BUTTON | EFI_ACPI_6_5_SLP_BUTTON,
+  { 0 },                               // ResetReg
+  0,                                   // ResetValue
+  0,                                   // ArmBootArch
+  EFI_ACPI_6_5_FIXED_ACPI_DESCRIPTION_TABLE_MINOR_REVISION,
+  0,                                   // XFirmwareCtrl
+  0,                                   // XDsdt (filled by AcpiTableDxe)
+  { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 }, { 0 },   // X PM1a..GPE1
+  { 0 },                               // SleepControlReg
+  { 0 },                               // SleepStatusReg
+  0                                    // HypervisorVendorIdentity
+};
+
+VOID *ReferenceAcpiTable = &Fadt;

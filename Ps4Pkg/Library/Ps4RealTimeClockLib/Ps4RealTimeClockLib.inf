@@ -1,0 +1,32 @@
+[Defines]
+  INF_VERSION    = 0x00010005
+  BASE_NAME      = Ps4RealTimeClockLib
+  FILE_GUID      = 7d3e5a4c-2b91-4f0e-9c6a-1e8f2d4b6a70
+  MODULE_TYPE    = BASE
+  VERSION_STRING = 1.0
+  LIBRARY_CLASS  = RealTimeClockLib
+
+[Sources]
+  Ps4RealTimeClockLib.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  EmbeddedPkg/EmbeddedPkg.dec
+  Ps4Pkg/Ps4Pkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  DebugLib
+  DxeServicesTableLib
+  IoLib
+  MemoryAllocationLib
+  PciCf8Lib
+  Ps4IccLib
+  TimeBaseLib
+  TimerLib
+  UefiBootServicesTableLib
+  UefiRuntimeLib
+
+[Guids]
+  gEfiEventVirtualAddressChangeGuid

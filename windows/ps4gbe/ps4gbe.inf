@@ -1,0 +1,96 @@
+;
+; ps4gbe.inf - PS4 southbridge Gigabit Ethernet (Marvell Yukon-2 core)
+;
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Net
+ClassGuid   = {4d36e972-e325-11ce-bfc1-08002be10318}
+Provider    = %Mfg%
+CatalogFile = ps4gbe.cat
+DriverVer   = 12/17/2026,1.0.0.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+ps4gbe.sys = 1
+
+[Manufacturer]
+%Mfg% = Ps4, NTamd64.10.0
+
+[Ps4.NTamd64.10.0]
+%Ps4Gbe.Belize% = Ps4Gbe, PCI\VEN_104D&DEV_90C9
+%Ps4Gbe.Aeolia% = Ps4Gbe, PCI\VEN_104D&DEV_909E
+%Ps4Gbe.Baikal% = Ps4Gbe, PCI\VEN_104D&DEV_90D8
+
+[Ps4Gbe.NT]
+Characteristics    = 0x84               ; NCF_PHYSICAL | NCF_HAS_UI
+BusType            = 5                  ; PCIBus
+*IfType            = 6                  ; IF_TYPE_ETHERNET_CSMACD
+*MediaType         = 0                  ; NdisMedium802_3
+*PhysicalMediaType = 14                 ; NdisPhysicalMedium802_3
+*IfConnectorPresent = 1
+*ConnectionType    = 1
+*DirectionType     = 0
+*AccessType        = 2
+*HardwareLoopback  = 0
+AddReg             = Ps4Gbe.Reg
+CopyFiles          = Ps4Gbe.Files
+
+[Ps4Gbe.NT.HW]
+AddReg = Ps4Gbe.Msi
+
+[Ps4Gbe.Msi]
+; MSI: the hypervisor turns the function's MSI into the southbridge glue's message
+HKR, "Interrupt Management", 0x00000010
+HKR, "Interrupt Management\MessageSignaledInterruptProperties", 0x00000010
+HKR, "Interrupt Management\MessageSignaledInterruptProperties", MSISupported, 0x00010001, 1
+HKR, "Interrupt Management\MessageSignaledInterruptProperties", MessageNumberLimit, 0x00010001, 1
+
+[Ps4Gbe.Reg]
+; Offloads, measured on the console 2026-12-03 (400 MB each way, 1 Gbit/s): receive 73 -> 98..110 MB/s at
+; CPU 59 -> 46 %, transmit 109 -> 117 MB/s at CPU 63 -> 34 %. 0 turns one off; OptTrial = 1 tries a change once (debug builds only).
+HKR, , RxLoan,     0x00010001, 1
+HKR, , RxChecksum, 0x00010001, 1
+HKR, , TxChecksum, 0x00010001, 1
+HKR, , Lso,        0x00010001, 1
+HKR, Ndi,            Service,    0, "ps4gbe"
+HKR, Ndi\Interfaces, UpperRange, 0, "ndis5"
+HKR, Ndi\Interfaces, LowerRange, 0, "ethernet"
+
+[Ps4Gbe.Files]
+ps4gbe.sys
+
+[Ps4Gbe.NT.Services]
+AddService = ps4gbe, 2, Ps4Gbe.Service, Ps4Gbe.EventLog
+
+[Ps4Gbe.Service]
+DisplayName    = %Ps4Gbe.Service%
+ServiceType    = 1                      ; SERVICE_KERNEL_DRIVER
+StartType      = 3                      ; SERVICE_DEMAND_START
+ErrorControl   = 1                      ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %13%\ps4gbe.sys
+LoadOrderGroup = NDIS
+AddReg         = Ps4Gbe.ServiceReg
+
+[Ps4Gbe.ServiceReg]
+HKR, , BootFlags, 0x00010001, 1         ; CM_SERVICE_NETWORK_BOOT_LOAD
+
+[Ps4Gbe.EventLog]
+AddReg = Ps4Gbe.EventLogReg
+
+[Ps4Gbe.EventLogReg]
+HKR, , EventMessageFile, 0x00020000, "%%SystemRoot%%\System32\netevent.dll"
+HKR, , TypesSupported,   0x00010001, 7
+
+[Strings]
+Mfg            = "PS4 UEFI"
+DiskName       = "PS4 Gigabit Ethernet driver"
+Ps4Gbe.Belize  = "PS4 Gigabit Ethernet (Belize)"
+Ps4Gbe.Aeolia  = "PS4 Gigabit Ethernet (Aeolia)"
+Ps4Gbe.Baikal  = "PS4 Gigabit Ethernet (Baikal)"
+Ps4Gbe.Service = "PS4 Gigabit Ethernet"

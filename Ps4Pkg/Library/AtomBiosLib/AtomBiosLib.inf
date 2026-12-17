@@ -1,0 +1,35 @@
+## @file
+#  amdgpu ATOM BIOS interpreter (MIT, from Linux drivers/gpu/drm/amd) for EDK2.
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent AND MIT
+##
+
+[Defines]
+  INF_VERSION    = 0x00010005
+  BASE_NAME      = AtomBiosLib
+  FILE_GUID      = 8c2a6f13-4b7e-4d90-a1c5-3e9f0b7d2a64
+  MODULE_TYPE    = BASE
+  VERSION_STRING = 0.1
+  LIBRARY_CLASS  = AtomBiosLib
+
+[Sources]
+  atom.c
+  atom-bits.h
+  atom-names.h
+  AtomGlue.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  Ps4Pkg/Ps4Pkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  DebugLib
+  MemoryAllocationLib
+  PrintLib
+  TimerLib
+
+[BuildOptions]
+  # third-party code: keep upstream as-is
+  GCC:*_*_*_CC_FLAGS = -Wno-unused-variable -Wno-unused-but-set-variable -Wno-sign-compare -Wno-implicit-fallthrough -Wno-error

@@ -1,0 +1,32 @@
+## @file
+#  Ps4VramDxe - apply Setup's "GPU memory" (gpu.vram in ps4setup.nv).
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION    = 0x00010005
+  BASE_NAME      = Ps4VramDxe
+  FILE_GUID      = 7b1e5c94-3a62-4d8f-b0c7-91e4a65d2f38
+  MODULE_TYPE    = DXE_DRIVER
+  VERSION_STRING = 1.0
+  ENTRY_POINT    = Ps4VramDxeEntry
+
+[Sources]
+  Ps4VramDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  Ps4Pkg/Ps4Pkg.dec
+
+[LibraryClasses]
+  DebugLib
+  PrintLib
+  UefiBootServicesTableLib
+  UefiRuntimeServicesTableLib
+  UefiDriverEntryPoint
+  UefiLib
+  Ps4ConfigLib
+
+[Depex]
+  TRUE

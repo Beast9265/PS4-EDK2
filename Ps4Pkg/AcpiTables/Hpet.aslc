@@ -1,0 +1,22 @@
+/** @file
+  HPET table (Belize HPET block; Ps4AcpiDxe patches the block id from
+  the live GCAP_ID register before installing).
+  SPDX-License-Identifier: BSD-2-Clause-Patent
+**/
+#include "Platform.h"
+
+EFI_ACPI_HIGH_PRECISION_EVENT_TIMER_TABLE_HEADER  Hpet = {
+  PS4_ACPI_HEADER (
+    EFI_ACPI_3_0_HIGH_PRECISION_EVENT_TIMER_TABLE_SIGNATURE,
+    EFI_ACPI_HIGH_PRECISION_EVENT_TIMER_TABLE_HEADER,
+    EFI_ACPI_HIGH_PRECISION_EVENT_TIMER_TABLE_REVISION,
+    SIGNATURE_64 ('P','S','4','H','P','E','T',' ')
+    ),
+  0,                                                // EventTimerBlockId (patched)
+  { EFI_ACPI_3_0_SYSTEM_MEMORY, 64, 0, EFI_ACPI_3_0_QWORD, PS4_HPET_BASE },
+  0,                                                // HpetNumber
+  0x80,                                             // MainCounterMinimumClockTickInPeriodicMode
+  EFI_ACPI_NO_PAGE_PROTECTION
+};
+
+VOID *ReferenceAcpiTable = &Hpet;

@@ -1,0 +1,20 @@
+[Defines]
+  INF_VERSION    = 0x00010005
+  BASE_NAME      = Ps4FanLib
+  FILE_GUID      = 6b1f0c52-3a8e-4d6f-9e2b-7c4d1a5f0e31
+  MODULE_TYPE    = BASE
+  VERSION_STRING = 1.0
+  LIBRARY_CLASS  = Ps4FanLib
+
+[Sources]
+  Ps4FanLib.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  Ps4Pkg/Ps4Pkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  DebugLib
+  Ps4IccLib

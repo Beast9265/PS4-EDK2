@@ -1,0 +1,41 @@
+## @file
+#  PS4 boot screen pictures (EDKII_PLATFORM_LOGO_PROTOCOL).
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION    = 0x00010005
+  BASE_NAME      = Ps4LogoDxe
+  FILE_GUID      = cbefc6d5-c5ac-45ee-94ff-a9a9a7095ea3
+  MODULE_TYPE    = DXE_DRIVER
+  VERSION_STRING = 1.0
+  ENTRY_POINT    = Ps4LogoDxeEntry
+
+[Sources]
+  Ps4LogoDxe.c
+  LogoData.h
+  StillData.h
+  Satin.c
+  Satin.h
+
+[Packages]
+  MdePkg/MdePkg.dec
+  Ps4Pkg/Ps4Pkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+
+[LibraryClasses]
+  UefiLib
+  DebugLib
+  MemoryAllocationLib
+  BaseMemoryLib
+  TimerLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+
+[Protocols]
+  gEfiGraphicsOutputProtocolGuid
+  gEdkiiPlatformLogoProtocolGuid     ## PRODUCES
+
+[Depex]
+  TRUE

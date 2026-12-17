@@ -1,0 +1,17 @@
+[Defines]
+  INF_VERSION    = 0x00010005
+  BASE_NAME      = Ps4XtsLib
+  FILE_GUID      = 5e0b93f7-2c41-4a68-b7d5-91e3a04c6f82
+  MODULE_TYPE    = BASE
+  VERSION_STRING = 1.0
+  LIBRARY_CLASS  = Ps4XtsLib
+
+[Sources]
+  Xts.c
+
+[Sources.X64]
+  X64/AesNi.nasm
+
+[Packages]
+  MdePkg/MdePkg.dec
+  Ps4Pkg/Ps4Pkg.dec

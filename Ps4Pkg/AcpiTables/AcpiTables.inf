@@ -1,0 +1,20 @@
+## @file
+#  PS4 platform ACPI tables (FADT, DSDT, HPET), installed by Ps4AcpiDxe.
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+[Defines]
+  INF_VERSION    = 0x00010005
+  BASE_NAME      = Ps4AcpiTables
+  FILE_GUID      = 3c8d1f6e-5a2b-4e7c-9d0f-8b6a4c2e1d93
+  MODULE_TYPE    = USER_DEFINED
+  VERSION_STRING = 1.0
+
+[Sources]
+  Platform.h
+  Fadt.aslc
+  Hpet.aslc
+  Spcr.aslc
+  Dsdt.asl
+
+[Packages]
+  MdePkg/MdePkg.dec

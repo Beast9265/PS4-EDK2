@@ -1,0 +1,13 @@
+; ps4cks.inf - only names the catalog for tools/cks/Sign-Ps4Drivers.ps1 (which signs ps4cks.sys itself).
+; ps4cks is a boot-start service, registered by Enable-Ps4Cks.ps1 (sc create), not installed from this INF.
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %Prov%
+CatalogFile = ps4cks.cat
+DriverVer   = 12/17/2026,1.0.0.0
+PnpLockdown = 1
+
+[Strings]
+Prov = "ps4-uefi"

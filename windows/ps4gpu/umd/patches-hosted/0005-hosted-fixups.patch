@@ -1,0 +1,30 @@
+Hosted RADV (mesa-amdgpu-wddm 757ef976) after patches/0001-0004, which were written for 3def864:
+- the host import check uses the per-chip VA limit that 0003 put in place of RADV_WDDM2_PRT_CONTROL_MASK
+- the IB dump of 0004 reads the current gather slot (757ef976 keeps several, bc250_gather[])
+
+diff --git a/src/amd/vulkan/winsys/wddm2/radv_wddm2_bo.c b/src/amd/vulkan/winsys/wddm2/radv_wddm2_bo.c
+index 84f559e..cd09033 100644
+--- a/src/amd/vulkan/winsys/wddm2/radv_wddm2_bo.c
++++ b/src/amd/vulkan/winsys/wddm2/radv_wddm2_bo.c
+@@ -1556,7 +1556,7 @@ radv_wddm2_bo_from_hosted(struct radeon_winsys *rws, void *identity, uint32_t al
+    struct radv_wddm2_winsys *ws=radv_wddm2_winsys(rws);
+    if (!ws->host.dispatch || identity!=ws->host.identity || !allocation || !va || !size ||
+        (flags & ~BC250_HOST_IMPORT_KNOWN_FLAGS) ||
+-       (va & 4095) || (size & 4095) || va>=RADV_WDDM2_PRT_CONTROL_MASK || size>RADV_WDDM2_PRT_CONTROL_MASK-va)
++       (va & 4095) || (size & 4095) || va>=ws->va.limit || size>ws->va.limit-va)
+       return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    struct radv_wddm2_bo *bo=CALLOC_STRUCT(radv_wddm2_bo);
+    if (!bo) return VK_ERROR_OUT_OF_HOST_MEMORY;
+diff --git a/src/amd/vulkan/winsys/wddm2/radv_wddm2_cs.c b/src/amd/vulkan/winsys/wddm2/radv_wddm2_cs.c
+index 1843d9d..ade3ad4 100644
+--- a/src/amd/vulkan/winsys/wddm2/radv_wddm2_cs.c
++++ b/src/amd/vulkan/winsys/wddm2/radv_wddm2_cs.c
+@@ -1136,7 +1136,7 @@ radv_wddm2_bc250_submit(struct radv_wddm2_ctx *ctx, struct radv_wddm2_queue *que
+             if (m)
+                src = m + (ibs[0].va - ibs[0].bo->va);
+          } else if (n > 1) {
+-            src = queue->bc250_gather_map;
++            src = queue->bc250_gather[queue->bc250_gather_index].map;
+          }
+          if (src) {
+             char path[512];

@@ -1,0 +1,836 @@
+diff --git a/src/amd/addrlib/src/core/addrswizzlersimd.h b/src/amd/addrlib/src/core/addrswizzlersimd.h
+index 521c926b..1745daf8 100644
+--- a/src/amd/addrlib/src/core/addrswizzlersimd.h
++++ b/src/amd/addrlib/src/core/addrswizzlersimd.h
+@@ -23,7 +23,7 @@
+ #define ADDR_HAS_AVX2 0
+ #define AVX2_FUNC
+ #elif defined(_MSC_VER) && !defined(__clang__) && (defined(_M_X64) || defined(_M_IX86))
+-// x86 visual studio builds
++// x86 visual studio builds (clang-cl takes the GCC/Clang branch: it needs the target attribute)
+ #define ADDR_HAS_AVX2 1
+ #define AVX2_FUNC
+ #elif defined(__x86_64__) || defined(__i386__)
+diff --git a/src/amd/common/ac_gpu_info.c b/src/amd/common/ac_gpu_info.c
+index 5c709058..22706cd3 100644
+--- a/src/amd/common/ac_gpu_info.c
++++ b/src/amd/common/ac_gpu_info.c
+@@ -643,6 +643,7 @@ ac_fill_memory_info(struct radeon_info *info, const struct drm_amdgpu_info_devic
+       case CHIP_HAINAN:
+       case CHIP_BONAIRE:
+       case CHIP_KAVERI:
++      case CHIP_LIVERPOOL:
+       case CHIP_ICELAND:
+       case CHIP_CARRIZO:
+       case CHIP_FIJI:
+@@ -698,6 +699,13 @@ ac_identify_chip(struct radeon_info *info, const struct drm_amdgpu_info_device *
+          identify_chip2(SPOOKY, KAVERI);
+          identify_chip2(KALINDI, KABINI);
+          identify_chip2(GODAVARI, KABINI);
++         /* Liverpool (PS4) reports FAMILY_KV with external_rev = rev_id + 0x61 (ps4-linux
++          * cik.c), inside Kaveri's SPOOKY range, so only the PCI device ID tells them apart.
++          * Gladius (PS4 Pro, 0x9924) is a different configuration and is not handled here.
++          */
++         if (device_info->device_id == 0x9920 || device_info->device_id == 0x9922 ||
++             device_info->device_id == 0x9923)
++            info->family = CHIP_LIVERPOOL;
+          break;
+       case FAMILY_VI:
+          identify_chip(ICELAND);
+@@ -2323,6 +2331,7 @@ int ac_get_gs_table_depth(enum amd_gfx_level gfx_level, enum radeon_family famil
+    case CHIP_VERDE:
+    case CHIP_BONAIRE:
+    case CHIP_HAWAII:
++   case CHIP_LIVERPOOL:
+    case CHIP_TONGA:
+    case CHIP_FIJI:
+    case CHIP_POLARIS10:
+@@ -2376,6 +2385,11 @@ void ac_fill_raster_config(struct radeon_info *info)
+       raster_config = 0x16000012;
+       raster_config_1 = 0x00000000;
+       break;
++   /* 2 SEs / 4 RBs, ps4-linux gfx_v7_0.c gfx_v7_0_get_csb_buffer (CHIP_LIVERPOOL) */
++   case CHIP_LIVERPOOL:
++      raster_config = 0x2a00161a;
++      raster_config_1 = 0x00000000;
++      break;
+    /* 2 SEs / 8 RBs */
+    case CHIP_TAHITI:
+    case CHIP_PITCAIRN:
+diff --git a/src/amd/common/amd_family.c b/src/amd/common/amd_family.c
+index 51c86447..315f8779 100644
+--- a/src/amd/common/amd_family.c
++++ b/src/amd/common/amd_family.c
+@@ -20,6 +20,7 @@ const char *ac_get_family_name(enum radeon_family family)
+    CASE(BONAIRE);
+    CASE(KABINI);
+    CASE(KAVERI);
++   CASE(LIVERPOOL);
+    CASE(HAWAII);
+    CASE(TONGA);
+    CASE(ICELAND);
+@@ -88,6 +89,8 @@ uint32_t ac_get_pci_device_id(enum radeon_family family)
+       return 0x6640;
+    case CHIP_KAVERI:
+       return 0x1304;
++   case CHIP_LIVERPOOL:
++      return 0x9923;
+    case CHIP_KABINI:
+       return 0x9830;
+    case CHIP_HAWAII:
+@@ -189,6 +192,7 @@ const char *ac_get_llvm_processor_name(enum radeon_family family)
+    case CHIP_KABINI:
+       return "kabini";
+    case CHIP_KAVERI:
++   case CHIP_LIVERPOOL:
+       return "kaveri";
+    case CHIP_HAWAII:
+       return "hawaii";
+diff --git a/src/amd/common/amd_family.h b/src/amd/common/amd_family.h
+index 0c30998e..ff11b646 100644
+--- a/src/amd/common/amd_family.h
++++ b/src/amd/common/amd_family.h
+@@ -88,6 +88,7 @@ enum radeon_family
+    CHIP_BONAIRE,
+    CHIP_KAVERI,
+    CHIP_KABINI,
++   CHIP_LIVERPOOL,      /* PlayStation 4 APU GPU (1002:9920/9922/9923), Kaveri-class, 2 SE */
+    CHIP_HAWAII,         /* Radeon 290, 390 */
+    /* GFX8 (Volcanic Islands & Polaris) */
+    CHIP_TONGA,          /* Radeon 285, 380 */
+diff --git a/src/amd/compiler/aco_print_asm.cpp b/src/amd/compiler/aco_print_asm.cpp
+index 6acb85a9..5c009f4f 100644
+--- a/src/amd/compiler/aco_print_asm.cpp
++++ b/src/amd/compiler/aco_print_asm.cpp
+@@ -117,7 +117,8 @@ to_clrx_device_name(amd_gfx_level gfx_level, radeon_family family)
+    case GFX7:
+       switch (family) {
+       case CHIP_BONAIRE: return "bonaire";
+-      case CHIP_KAVERI: return "gfx700";
++      case CHIP_KAVERI:
++      case CHIP_LIVERPOOL: return "gfx700";
+       case CHIP_HAWAII: return "hawaii";
+       default: return nullptr;
+       }
+diff --git a/src/amd/vulkan/meson.build b/src/amd/vulkan/meson.build
+index 9c20b66a..ed582858 100644
+--- a/src/amd/vulkan/meson.build
++++ b/src/amd/vulkan/meson.build
+@@ -238,6 +238,8 @@ radv_deps = []
+ if with_vulkan_dx
+   libradv_files += files(
+     'winsys/wddm2/radv_wddm2_bo.c',
++    'winsys/wddm2/radv_wddm2_caps.c',
++    'winsys/wddm2/radv_wddm2_caps.h',
+     'winsys/wddm2/radv_wddm2_bo.h',
+     'winsys/wddm2/radv_wddm2_cs.c',
+     'winsys/wddm2/radv_wddm2_cs.h',
+diff --git a/src/amd/vulkan/radv_radeon_winsys.h b/src/amd/vulkan/radv_radeon_winsys.h
+index c192e6d8..b40277a5 100644
+--- a/src/amd/vulkan/radv_radeon_winsys.h
++++ b/src/amd/vulkan/radv_radeon_winsys.h
+@@ -31,6 +31,7 @@ struct vk_sync_type;
+ struct vk_sync_wait;
+ struct vk_sync_signal;
+ struct wsi_device;
++struct radv_image;
+ 
+ enum radeon_bo_domain { /* bitfield */
+                         RADEON_DOMAIN_GTT = 2,
+diff --git a/src/amd/vulkan/winsys/wddm2/radv_wddm2_bc250.h b/src/amd/vulkan/winsys/wddm2/radv_wddm2_bc250.h
+index 76e436fa..dda4aab5 100644
+--- a/src/amd/vulkan/winsys/wddm2/radv_wddm2_bc250.h
++++ b/src/amd/vulkan/winsys/wddm2/radv_wddm2_bc250.h
+@@ -15,6 +15,12 @@
+ #define BC250_HEAP_GTT  0x2u
+ #define BC250_HEAP_VRAM 0x4u
+ #define BC250_IP_GFX    0u
++#define BC250_IP_COMPUTE 1u /* AMDGPU_HW_IP_COMPUTE; contract: runs on WDDM node 2 only */
++
++/* WDDM node ordinals (contract ADR 0013): 0 = 3D/GFX, 1 = SDMA paging (never a UMD queue),
++ * 2 = one MEC compute queue when bit 2 of submittable_node_mask is set. */
++#define BC250_NODE_GFX     0u
++#define BC250_NODE_COMPUTE 2u
+ 
+ #define BC250_A_EXACT_VA 0x1u
+ 
+diff --git a/src/amd/vulkan/winsys/wddm2/radv_wddm2_bo.c b/src/amd/vulkan/winsys/wddm2/radv_wddm2_bo.c
+index 51f993ee..c9e884db 100644
+--- a/src/amd/vulkan/winsys/wddm2/radv_wddm2_bo.c
++++ b/src/amd/vulkan/winsys/wddm2/radv_wddm2_bo.c
+@@ -388,11 +388,11 @@ radv_wddm2_reserve_va_range(struct radv_wddm2_winsys *ws, struct radv_wddm2_bo *
+       min = RADV_WDDM2_32BIT_HEAP_START;
+       max = RADV_WDDM2_HEAP_START;
+    } else if (flags & RADEON_FLAG_REPLAYABLE) {
+-      min = RADV_WDDM2_REPLAY_HEAP_START;
+-      max = min + (4ull << 32);
++      min = ws->va.replay_start;
++      max = ws->va.replay_end;
+    } else {
+       min = RADV_WDDM2_HEAP_START;
+-      max = RADV_WDDM2_REPLAY_HEAP_START;
++      max = ws->va.replay_start;
+    }
+ 
+    if (address && (address < min || address >= max || reserved_size > max - address))
+@@ -485,7 +485,10 @@ static bool
+ radv_wddm2_init_sparse_alias(struct radv_wddm2_winsys *ws, struct radv_wddm2_bo *bo)
+ {
+    const uint64_t low = bo->base.va;
+-   const uint64_t high = low | RADV_WDDM2_PRT_CONTROL_MASK;
++   const uint64_t high = low | ws->va.prt_mask;
++
++   if (!ws->va.prt_mask)
++      return false; /* GFX6-8: no alias view (sparse is not exposed there) */
+    D3DDDI_RESERVEGPUVIRTUALADDRESS reserve = {
+       .hAdapter = ws->adapter_h,
+       .BaseAddress = high,
+@@ -563,7 +566,7 @@ radv_wddm2_virtual_bo_create(struct radeon_winsys *_ws, uint64_t size, unsigned
+       result = radv_wddm2_init_null_prt_bo(ws);
+       if (result != VK_SUCCESS)
+          goto error_va_reserve;
+-      address &= ~RADV_WDDM2_PRT_CONTROL_MASK;
++      address &= ~ws->va.prt_mask;
+    }
+    bo->base.va = radv_wddm2_reserve_va_range(ws, bo, size, alignment, flags, address);
+    if (bo->base.va == 0) {
+@@ -639,8 +642,7 @@ radv_wddm2_bo_create_internal(struct radeon_winsys *_ws, uint64_t size, unsigned
+    /* The contract has no userptr allocation. A normal BO would be the wrong object. */
+    if (ws->bc250 && cpu_ptr)
+       return VK_ERROR_FEATURE_NOT_PRESENT;
+-   if (address && (address >= RADV_WDDM2_PRT_CONTROL_MASK ||
+-                   size > RADV_WDDM2_PRT_CONTROL_MASK - address))
++   if (address && (address >= ws->va.limit || size > ws->va.limit - address))
+       return VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS;
+ 
+    bo = CALLOC_STRUCT(radv_wddm2_bo);
+@@ -758,10 +760,10 @@ radv_wddm2_bo_create_internal(struct radeon_winsys *_ws, uint64_t size, unsigned
+ 
+    D3DGPU_VIRTUAL_ADDRESS min = flags & RADEON_FLAG_32BIT ? RADV_WDDM2_32BIT_HEAP_START : RADV_WDDM2_HEAP_START;
+    if (flags & RADEON_FLAG_REPLAYABLE)
+-      min = RADV_WDDM2_REPLAY_HEAP_START;
+-   D3DGPU_VIRTUAL_ADDRESS max = flags & RADEON_FLAG_32BIT ? RADV_WDDM2_HEAP_START : RADV_WDDM2_REPLAY_HEAP_START;
++      min = ws->va.replay_start;
++   D3DGPU_VIRTUAL_ADDRESS max = flags & RADEON_FLAG_32BIT ? RADV_WDDM2_HEAP_START : ws->va.replay_start;
+    if (flags & RADEON_FLAG_REPLAYABLE)
+-      max = RADV_WDDM2_REPLAY_HEAP_START + (4ull << 32);
++      max = ws->va.replay_end;
+    D3DDDI_MAPGPUVIRTUALADDRESS map = {
+       .hPagingQueue = ws->paging_queue_h,
+       .BaseAddress = address, //0, //bo->base.va == 0x100002000 ? 0 : bo->base.va,
+@@ -1799,7 +1801,12 @@ radv_wddm2_bo_from_handle(struct radeon_winsys *_ws, void *handle, unsigned prio
+          goto error_import;
+       }
+       bo->base.size = align64(surface.size, 4096); /* KMD ROUND_TO_PAGES(Size) */
+-      bo->md.u.gfx9.swizzle_mode = 0; /* radv_patch_surface_from_metadata: linear */
++      /* radv_patch_surface_from_metadata: linear (GFX9+: swizzle 0; GFX6-8: legacy LINEAR = 0) */
++      bo->md.u.gfx9.swizzle_mode = 0;
++      if (ws->gpu_info.gfx_level < GFX9) {
++         bo->md.u.legacy.microtile = RADEON_LAYOUT_LINEAR;
++         bo->md.u.legacy.macrotile = RADEON_LAYOUT_LINEAR;
++      }
+       bo->md.metadata_type = RADEON_METADATA_TYPE_KMW;
+       bo->md.kmw.pitch_bytes = surface.pitch;
+       bo->md.kmw.surf_size = surface.size;
+@@ -1807,7 +1814,15 @@ radv_wddm2_bo_from_handle(struct radeon_winsys *_ws, void *handle, unsigned prio
+       struct alloc_entry *entry = (struct alloc_entry *)((uint8_t *)pdata + sizeof(struct alloc_header));
+       struct alloc_surf *surf = (struct alloc_surf *)((uint8_t *)entry + sizeof(struct alloc_entry));
+       bo->base.size = entry->bo_info.phys_size;
+-      bo->md.u.gfx9.swizzle_mode = surf->swizzle_mode;
++      if (ws->gpu_info.gfx_level >= GFX9) {
++         bo->md.u.gfx9.swizzle_mode = surf->swizzle_mode;
++      } else {
++         /* GFX6-8 read md.u.legacy (radv_patch_surface_from_metadata), which shares storage with
++          * gfx9.swizzle_mode. The KMD describes these surfaces as linear (swizzle 0x20), so say
++          * linear in the legacy terms rather than alias a GFX9 swizzle code into microtile. */
++         bo->md.u.legacy.microtile = RADEON_LAYOUT_LINEAR;
++         bo->md.u.legacy.macrotile = RADEON_LAYOUT_LINEAR;
++      }
+       bo->md.metadata_type = RADEON_METADATA_TYPE_KMW;
+       bo->md.kmw.pitch_bytes = surf->width;
+       bo->md.kmw.surf_size = surf->slice_size;
+@@ -1817,7 +1832,7 @@ radv_wddm2_bo_from_handle(struct radeon_winsys *_ws, void *handle, unsigned prio
+    D3DDDI_MAPGPUVIRTUALADDRESS map = {
+       .hPagingQueue = ws->paging_queue_h,
+       .MinimumAddress = RADV_WDDM2_HEAP_START,
+-      .MaximumAddress = RADV_WDDM2_REPLAY_HEAP_START,
++      .MaximumAddress = ws->va.replay_start,
+       .hAllocation = bo->base.handle,
+       .Protection = {
+          .Write = 1,
+@@ -2497,8 +2512,8 @@ radv_wddm2_virtual_bo_map(struct radv_wddm2_winsys *ws, struct radv_wddm2_ctx *c
+    VkResult result = radv_wddm2_virtual_bind_append(ctx, ip_type, parent->base.va, &op);
+    if (result != VK_SUCCESS || !parent->emulate_sparse_residency)
+       return result;
+-   op.MapProtect.BaseAddress &= ~RADV_WDDM2_PRT_CONTROL_MASK;
+-   return radv_wddm2_virtual_bind_append(ctx, ip_type, parent->base.va & ~RADV_WDDM2_PRT_CONTROL_MASK, &op);
++   op.MapProtect.BaseAddress &= ~parent->ws->va.prt_mask;
++   return radv_wddm2_virtual_bind_append(ctx, ip_type, parent->base.va & ~parent->ws->va.prt_mask, &op);
+ }
+ 
+ static VkResult
+@@ -2518,7 +2533,7 @@ radv_wddm2_virtual_bo_unmap(struct radv_wddm2_winsys *ws, struct radv_wddm2_ctx
+    if (result != VK_SUCCESS || !parent->emulate_sparse_residency)
+       return result;
+ 
+-   uint64_t va = (parent->base.va & ~RADV_WDDM2_PRT_CONTROL_MASK) + offset;
++   uint64_t va = (parent->base.va & ~ws->va.prt_mask) + offset;
+    while (size) {
+       const uint64_t bytes = MIN2(size, ws->null_prt.bo->size);
+       op = (D3DDDI_UPDATEGPUVIRTUALADDRESS_OPERATION){
+@@ -2531,7 +2546,7 @@ radv_wddm2_virtual_bo_unmap(struct radv_wddm2_winsys *ws, struct radv_wddm2_ctx
+             .DriverProtection = 1,
+          },
+       };
+-      result = radv_wddm2_virtual_bind_append(ctx, ip_type, parent->base.va & ~RADV_WDDM2_PRT_CONTROL_MASK, &op);
++      result = radv_wddm2_virtual_bind_append(ctx, ip_type, parent->base.va & ~ws->va.prt_mask, &op);
+       if (result != VK_SUCCESS)
+          return result;
+       size -= bytes;
+@@ -2597,7 +2612,7 @@ radv_wddm2_bo_from_hosted(struct radeon_winsys *rws, void *identity, uint32_t al
+    struct radv_wddm2_winsys *ws=radv_wddm2_winsys(rws);
+    if (!ws->host.dispatch || identity!=ws->host.identity || !allocation || !va || !size ||
+        (flags & ~BC250_HOST_IMPORT_KNOWN_FLAGS) ||
+-       (va & 4095) || (size & 4095) || va>=RADV_WDDM2_PRT_CONTROL_MASK || size>RADV_WDDM2_PRT_CONTROL_MASK-va)
++       (va & 4095) || (size & 4095) || va>=ws->va.limit || size>ws->va.limit-va)
+       return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+    struct radv_wddm2_bo *bo=CALLOC_STRUCT(radv_wddm2_bo);
+    if (!bo) return VK_ERROR_OUT_OF_HOST_MEMORY;
+diff --git a/src/amd/vulkan/winsys/wddm2/radv_wddm2_bo.h b/src/amd/vulkan/winsys/wddm2/radv_wddm2_bo.h
+index 4d794e84..b0df0f01 100644
+--- a/src/amd/vulkan/winsys/wddm2/radv_wddm2_bo.h
++++ b/src/amd/vulkan/winsys/wddm2/radv_wddm2_bo.h
+@@ -30,16 +30,30 @@
+ 
+ #include "radv_wddm2_winsys.h"
+ #include "util/u_atomic.h"
++#include "radv_wddm2_caps.h"
+ 
++/* GPU VA layout. The 32-bit heap and the start of the general heap are common to every chip:
++ * 4..8 GiB is the 32-bit heap (address32_hi = 1), the general heap starts at 8 GiB. The top end
++ * depends on the GPUVM width and lives in radv_wddm2_winsys::va (radv_wddm2_va_layout_init):
++ *
++ *   GFX9+ (48-bit VM, BC-250):
++ *     general [8 GiB, 32 TiB), replay [32 TiB, 32 TiB + 4 GiB), PRT alias bit 46.
++ *     Both sparse views must stay below the GFX10 canonical-address hole (bit 47).
++ *     Ordinary, imported and capture/replay allocations all keep control bit 46 clear.
++ *     Linux reference: amdgpu_kms.c AMDGPU_INFO_DEV_INFO VA limits; E33 high-VA controls.
++ *   GFX6-8 (40-bit VM, Liverpool/CIK: VM_CONTEXTn_PAGE_TABLE_END_ADDR covers 1 TiB, or less
++ *     when the KMD reports a smaller device.virtual_address_max):
++ *     general [8 GiB, top - 4 GiB), replay [top - 4 GiB, top), no PRT alias: sparse is off
++ *     on GFX7-8 in Mesa (ac_gpu_info.c, "GPU hangs in the VK CTS"), so the null-PRT SMEM
++ *     workaround is not needed and address_prt_wa_control_bit stays 0.
++ */
+ #define RADV_WDDM2_HEAP_START          0x0000000200000000ull
+ #define RADV_WDDM2_32BIT_HEAP_START    0x0000000100000000ull
+-/* Both sparse views must stay below the GFX10 canonical-address hole (bit 47).
+- * Ordinary, imported and capture/replay allocations all keep control bit 46 clear.
+- * Linux reference: amdgpu_kms.c AMDGPU_INFO_DEV_INFO VA limits; E33 high-VA controls.
+- */
+-#define RADV_WDDM2_PRT_CONTROL_BIT    46
+-#define RADV_WDDM2_PRT_CONTROL_MASK   (1ull << RADV_WDDM2_PRT_CONTROL_BIT)
+-#define RADV_WDDM2_REPLAY_HEAP_START   (1ull << 45)
++#define RADV_WDDM2_REPLAY_HEAP_SIZE    (4ull << 32)
++#define RADV_WDDM2_GFX9_PRT_CONTROL_BIT RADV_WDDM2_CAPS_GFX9_PRT_CONTROL_BIT
++#define RADV_WDDM2_GFX9_REPLAY_HEAP_START (1ull << 45)
++#define RADV_WDDM2_GFX6_VA_BITS        40
++_Static_assert(RADV_WDDM2_32BIT_HEAP_START >> 32 == RADV_WDDM2_CAPS_ADDRESS32_HI, "address32_hi");
+ 
+ struct radv_wddm2_bo {
+    struct radeon_winsys_bo base;
+diff --git a/src/amd/vulkan/winsys/wddm2/radv_wddm2_caps.c b/src/amd/vulkan/winsys/wddm2/radv_wddm2_caps.c
+new file mode 100644
+index 00000000..7216f1fc
+--- /dev/null
++++ b/src/amd/vulkan/winsys/wddm2/radv_wddm2_caps.c
+@@ -0,0 +1,173 @@
++/*
++ * Copyright © 2026 the ps4-uefi authors
++ * SPDX-License-Identifier: MIT
++ *
++ * The caps blob (driver/contract/bc250_umd_private.h, version 3, 1472 bytes) that the KMD
++ * returns for KMTQAITYPE_UMDRIVERPRIVATE, turned into radeon_info. Moved out of
++ * radv_wddm2_winsys.c unchanged in substance so that it has no Windows dependency and the
++ * same code can be compiled into a host test (windows/ps4gpu/umd/test in ps4-uefi).
++ */
++
++#include <stdio.h>
++#include <string.h>
++
++#include "radv_wddm2_caps.h"
++#include "radv_wddm2_bc250.h"
++#include "common/ac_gpu_info.h"
++#include "common/ac_linux_drm.h"
++#include "common/amd_family.h"
++#include "util/macros.h"
++
++/* Offsets of driver/contract/bc250_umd_private.h version 3, checked by blob_off.c. */
++#define BC250_OFF_DEVICE 16u
++#define BC250_OFF_MEMORY 464u
++#define BC250_OFF_HW_IP 560u
++#define BC250_OFF_HW_IP_MASK 960u
++#define BC250_OFF_HW_IP_INST 964u
++#define BC250_OFF_GB_ADDR 1008u
++#define BC250_OFF_MC_ARB 1012u
++#define BC250_OFF_TILE_MODE 1016u       /* tiling.gb_tile_mode[32], GFX6-8 only */
++#define BC250_OFF_MACRO_TILE_MODE 1144u /* tiling.gb_macro_tile_mode[16], GFX7-8 only */
++#define BC250_OFF_FW_ME 1208u
++#define BC250_OFF_FW_PFP 1216u
++#define BC250_OFF_FW_MEC 1232u
++#define BC250_OFF_DRM_MAJOR 1272u
++#define BC250_OFF_ADDR32 1284u
++#define BC250_OFF_MAX_IBS 1344u
++#define BC250_OFF_NODE_MASK 1408u       /* version 3: submittable_node_mask */
++
++static uint32_t
++bc250_rd32(const uint8_t *p, uint32_t off)
++{
++   uint32_t v;
++   memcpy(&v, p + off, sizeof(v));
++   return v;
++}
++
++static uint64_t
++bc250_rd64(const uint8_t *p, uint32_t off)
++{
++   uint64_t v;
++   memcpy(&v, p + off, sizeof(v));
++   return v;
++}
++
++bool
++radv_wddm2_caps_parse(const uint8_t *blob, size_t blob_size, bool compiler_compat_mode,
++                      struct radeon_info *info, struct drm_amdgpu_info_device *dev,
++                      struct drm_amdgpu_memory_info *mem, uint32_t *node_mask)
++{
++   struct amdgpu_gpu_info amdinfo = {0};
++   uint32_t mask, i;
++
++   _Static_assert(sizeof(*dev) == 448, "BC-250 device blob is the kernel's 448-byte structure");
++   /* ac_linux_drm.h's hw-ip struct drops the kernel's capabilities_flags, so it is not the
++    * 40-byte record. The fields below are copied from those kernel offsets.
++    */
++
++   if (blob_size < RADV_WDDM2_CAPS_SIZE_V3 || bc250_rd32(blob, 0) != BC250_CAPS_MAGIC ||
++       bc250_rd32(blob, 4) < 3 || bc250_rd32(blob, 8) < RADV_WDDM2_CAPS_SIZE_V3)
++      return false;
++
++   memcpy(dev, blob + BC250_OFF_DEVICE, sizeof(*dev));
++   mem->vram.total_heap_size = bc250_rd64(blob, BC250_OFF_MEMORY + 0 * 32);
++   mem->cpu_accessible_vram.total_heap_size = bc250_rd64(blob, BC250_OFF_MEMORY + 1 * 32);
++   mem->gtt.total_heap_size = bc250_rd64(blob, BC250_OFF_MEMORY + 2 * 32);
++
++   info->drm_major = bc250_rd32(blob, BC250_OFF_DRM_MAJOR);
++   info->drm_minor = bc250_rd32(blob, BC250_OFF_DRM_MAJOR + 4);
++   info->drm_patchlevel = bc250_rd32(blob, BC250_OFF_DRM_MAJOR + 8);
++   info->is_amdgpu = true;
++   /* This is a winsys VA policy, not a hardware capability. The reference
++    * blob carries Linux's high VA aperture; WDDM allocates 32-bit BOs in
++    * RADV_WDDM2_32BIT_HEAP_START. Shader pointer expansion must match it.
++    * 4 GiB is inside the 40-bit GFX6-8 VM too, so this holds on every chip. */
++   info->address32_hi = RADV_WDDM2_CAPS_ADDRESS32_HI;
++   info->userq_ip_mask = 0;
++
++   mask = bc250_rd32(blob, BC250_OFF_HW_IP_MASK);
++   for (i = 0; i < 10 && i < AMD_NUM_IP_TYPES; i++) {
++      struct drm_amdgpu_info_hw_ip ip;
++      uint32_t base;
++      if (!(mask & (1u << i)))
++         continue;
++      base = BC250_OFF_HW_IP + i * 40u;
++      memset(&ip, 0, sizeof(ip));
++      ip.hw_ip_version_major = bc250_rd32(blob, base + 0);
++      ip.hw_ip_version_minor = bc250_rd32(blob, base + 4);
++      /* kernel +8 is capabilities_flags (u64); Mesa's struct has no such field */
++      ip.ib_start_alignment = bc250_rd32(blob, base + 16);
++      ip.ib_size_alignment = bc250_rd32(blob, base + 20);
++      ip.available_rings = bc250_rd32(blob, base + 24);
++      ip.ip_discovery_version = bc250_rd32(blob, base + 28);
++      if (ac_fill_hw_ip_info(info, dev, i, &ip))
++         info->ip[i].num_instances = bc250_rd32(blob, BC250_OFF_HW_IP_INST + i * 4);
++   }
++
++   info->me_fw_version = bc250_rd32(blob, BC250_OFF_FW_ME);
++   info->me_fw_feature = bc250_rd32(blob, BC250_OFF_FW_ME + 4);
++   info->pfp_fw_version = bc250_rd32(blob, BC250_OFF_FW_PFP);
++   info->pfp_fw_feature = bc250_rd32(blob, BC250_OFF_FW_PFP + 4);
++   info->mec_fw_version = bc250_rd32(blob, BC250_OFF_FW_MEC);
++   info->mec_fw_feature = bc250_rd32(blob, BC250_OFF_FW_MEC + 4);
++
++   if (!ac_identify_chip(info, dev)) {
++      fprintf(stderr, "radv-wddm2: ac_identify_chip refused the caps blob\n");
++      return false;
++   }
++
++   /* Contract: 0 means "not measured", fall back exactly as Mesa does without the query. */
++   ac_get_default_max_submitted_ibs(info);
++   for (i = 0; i < 10 && i < AMD_NUM_IP_TYPES; i++) {
++      uint32_t n = bc250_rd32(blob, BC250_OFF_MAX_IBS + i * 4);
++      if (n)
++         info->max_submitted_ibs[i] = n;
++   }
++
++   ac_fill_memory_info(info, dev, mem);
++   ac_fill_hw_info(info, dev);
++   amdinfo.gb_addr_cfg = bc250_rd32(blob, BC250_OFF_GB_ADDR);
++   amdinfo.mc_arb_ramcfg = bc250_rd32(blob, BC250_OFF_MC_ARB);
++   for (i = 0; i < 32; i++)
++      amdinfo.gb_tile_mode[i] = bc250_rd32(blob, BC250_OFF_TILE_MODE + i * 4);
++   for (i = 0; i < 16; i++)
++      amdinfo.gb_macro_tile_mode[i] = bc250_rd32(blob, BC250_OFF_MACRO_TILE_MODE + i * 4);
++   /* GFX6-8 derive num_tile_pipes and every legacy surface layout from these tables
++    * (ac_fill_tiling_info, addrlib CiLib). An all-zero table would silently mean P2/linear. */
++   if (info->gfx_level < GFX9 && !amdinfo.gb_tile_mode[14]) {
++      fprintf(stderr, "radv-wddm2: caps blob has no GB_TILE_MODE table, required before GFX9\n");
++      return false;
++   }
++   ac_fill_tiling_info(info, &amdinfo);
++   ac_fill_feature_info(info, dev);
++   ac_fill_bug_info(info);
++   ac_fill_tess_info(info);
++   ac_fill_compiler_info(info, dev, compiler_compat_mode);
++   ac_fill_raster_config(info);
++   ac_fill_scratch_info(info);
++
++   /* Native paired-view controls pass (E33). Sparse remains experimental
++    * until shader/image and queued PTE relocation coverage is complete. */
++   /* GFX9+ only: GFX6-8 have a 40-bit VM and no sparse in Mesa, so no alias view. */
++   info->address_prt_wa_control_bit = info->gfx_level >= GFX9 ? RADV_WDDM2_CAPS_GFX9_PRT_CONTROL_BIT : 0;
++   info->has_sparse = false;
++   info->has_vm_always_valid = true;
++   info->has_timeline_syncobj = true;
++   info->spi_cu_en = ~0u;
++   info->pcie_gen = dev->pcie_gen;
++   info->pcie_num_lanes = dev->pcie_num_lanes;
++   info->max_gflops = (info->gfx_level >= GFX11 ? 256 : 128) * info->num_cu * info->max_gpu_freq_mhz / 1000;
++
++   /* Queues a UMD may open (contract v3, ADR 0013): node 0 GFX always, node 2 one MEC compute
++    * queue when bit 2 is set, node 1 (SDMA) never. Whatever hw_ip[] says, a queue family RADV
++    * exposes must have a node behind it, so clamp the IP table to the node mask. */
++   *node_mask = bc250_rd32(blob, BC250_OFF_NODE_MASK) | (1u << BC250_NODE_GFX);
++   if (!(*node_mask & (1u << BC250_NODE_COMPUTE)))
++      info->ip[AMD_IP_COMPUTE].num_queues = 0;
++   else
++      info->ip[AMD_IP_COMPUTE].num_queues = MIN2(info->ip[AMD_IP_COMPUTE].num_queues, 1);
++   info->ip[AMD_IP_SDMA].num_queues = 0;
++
++   return true;
++}
++
+diff --git a/src/amd/vulkan/winsys/wddm2/radv_wddm2_caps.h b/src/amd/vulkan/winsys/wddm2/radv_wddm2_caps.h
+new file mode 100644
+index 00000000..3540fe36
+--- /dev/null
++++ b/src/amd/vulkan/winsys/wddm2/radv_wddm2_caps.h
+@@ -0,0 +1,30 @@
++/*
++ * Copyright © 2026 the ps4-uefi authors
++ * SPDX-License-Identifier: MIT
++ */
++#ifndef RADV_WDDM2_CAPS_H
++#define RADV_WDDM2_CAPS_H
++
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++
++struct radeon_info;
++struct drm_amdgpu_info_device;
++struct drm_amdgpu_memory_info;
++
++#define RADV_WDDM2_CAPS_SIZE_V3 1472u
++
++/* 4..8 GiB: the 32-bit heap, see radv_wddm2_bo.h. address32_hi must match it. */
++#define RADV_WDDM2_CAPS_ADDRESS32_HI 1u
++/* GFX9+ sparse alias bit, see radv_wddm2_bo.h. */
++#define RADV_WDDM2_CAPS_GFX9_PRT_CONTROL_BIT 46
++
++/* Fill *info (zero-initialised by the caller) from a caps blob. *node_mask receives
++ * submittable_node_mask with bit 0 forced. Returns false if the blob is not ours, is older
++ * than version 3, or lacks something the chip needs (GFX6-8: the GB_TILE_MODE table). */
++bool radv_wddm2_caps_parse(const uint8_t *blob, size_t blob_size, bool compiler_compat_mode,
++                           struct radeon_info *info, struct drm_amdgpu_info_device *dev,
++                           struct drm_amdgpu_memory_info *mem, uint32_t *node_mask);
++
++#endif
+diff --git a/src/amd/vulkan/winsys/wddm2/radv_wddm2_cs.c b/src/amd/vulkan/winsys/wddm2/radv_wddm2_cs.c
+index be9e4bbe..937c66c9 100644
+--- a/src/amd/vulkan/winsys/wddm2/radv_wddm2_cs.c
++++ b/src/amd/vulkan/winsys/wddm2/radv_wddm2_cs.c
+@@ -354,16 +354,24 @@ radv_wddm2_queue_init(struct radv_wddm2_winsys *ws, enum amd_ip_type hw_ip,
+    UINT private_size = sizeof(create_context_data);
+ 
+    if (ws->bc250) {
+-      /* GFX1013 has no compute queue (fact M50). Node 1 is not a UMD queue. */
+-      if (hw_ip != AMD_IP_GFX)
++      /* Node 1 (SDMA) is never a UMD queue. Compute exists only when the KMD sets bit 2 of
++       * submittable_node_mask (caps v3): GFX1013 has no usable compute queue (fact M50, and
++       * ac_fill_hw_ip_info drops it), while GFX7 Liverpool has MEC queues the KMD may expose
++       * on node 2. Anything else is not a queue here. */
++      if (hw_ip == AMD_IP_GFX) {
++         node = BC250_NODE_GFX;
++         bc250_ctx.ip_type = BC250_IP_GFX;
++      } else if (hw_ip == AMD_IP_COMPUTE && (ws->submittable_node_mask & (1u << BC250_NODE_COMPUTE))) {
++         node = BC250_NODE_COMPUTE;
++         bc250_ctx.ip_type = BC250_IP_COMPUTE;
++      } else {
+          return VK_SUCCESS;
+-      node = 0;
++      }
+       bc250_ctx.magic = BC250_CONTEXT_MAGIC;
+       bc250_ctx.version = 2;
+       bc250_ctx.size = sizeof(bc250_ctx);
+       _Static_assert(sizeof(bc250_ctx) == 80, "BC2C version 2 is 80 bytes");
+-      bc250_ctx.ip_type = BC250_IP_GFX;
+-      bc250_ctx.node_ordinal = 0;
++      bc250_ctx.node_ordinal = node;
+       private_data = &bc250_ctx;
+       private_size = sizeof(bc250_ctx);
+    } else if (hw_ip == AMD_IP_GFX) {
+@@ -1249,11 +1257,12 @@ radv_wddm2_bc250_submit(struct radv_wddm2_ctx *ctx, struct radv_wddm2_queue *que
+    blob.magic = BC250_SUBMIT_MAGIC;
+    blob.version = 1;
+    blob.num_ibs = 1;
+-   blob.ip_type = BC250_IP_GFX;
++   /* Must equal the context's ip_type (contract BC2S). */
++   blob.ip_type = queue->hw_ip == AMD_IP_COMPUTE ? BC250_IP_COMPUTE : BC250_IP_GFX;
+    blob.size = 40 + sizeof(struct bc250_ib_blob);
+    blob.ib[0].va_start = va;
+    blob.ib[0].ib_bytes = bytes;
+-   blob.ib[0].ip_type = BC250_IP_GFX;
++   blob.ib[0].ip_type = blob.ip_type;
+ 
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.Commands = va;
+diff --git a/src/amd/vulkan/winsys/wddm2/radv_wddm2_winsys.c b/src/amd/vulkan/winsys/wddm2/radv_wddm2_winsys.c
+index 97851e95..ff6b73f7 100644
+--- a/src/amd/vulkan/winsys/wddm2/radv_wddm2_winsys.c
++++ b/src/amd/vulkan/winsys/wddm2/radv_wddm2_winsys.c
+@@ -36,6 +36,7 @@
+ 
+ #include "radv_wddm2_winsys.h"
+ #include "radv_wddm2_bc250.h"
++#include "radv_wddm2_caps.h"
+ 
+ #include "util/macros.h"
+ #include "util/u_string.h"
+@@ -115,136 +116,55 @@ kmd_to_amdgpu_vram_type(uint32_t kmd_type)
+    }
+ }
+ 
+-/* Offsets of driver/contract/bc250_umd_private.h version 3, checked by blob_off.c. */
+-#define BC250_OFF_DEVICE 16u
+-#define BC250_OFF_MEMORY 464u
+-#define BC250_OFF_HW_IP 560u
+-#define BC250_OFF_HW_IP_MASK 960u
+-#define BC250_OFF_HW_IP_INST 964u
+-#define BC250_OFF_GB_ADDR 1008u
+-#define BC250_OFF_MC_ARB 1012u
+-#define BC250_OFF_FW_ME 1208u
+-#define BC250_OFF_FW_PFP 1216u
+-#define BC250_OFF_FW_MEC 1232u
+-#define BC250_OFF_DRM_MAJOR 1272u
+-#define BC250_OFF_ADDR32 1284u
+-#define BC250_OFF_MAX_IBS 1344u
+-
+-static uint32_t
+-bc250_rd32(const uint8_t *p, uint32_t off)
+-{
+-   uint32_t v;
+-   memcpy(&v, p + off, sizeof(v));
+-   return v;
+-}
+-
+-static uint64_t
+-bc250_rd64(const uint8_t *p, uint32_t off)
+-{
+-   uint64_t v;
+-   memcpy(&v, p + off, sizeof(v));
+-   return v;
+-}
+-
+ /* True when QueryAdapterInfo returned our caps blob and radeon_info was filled from it.
+  * The AMD private-data parser below is the wrong shape for this blob (1472 bytes, not 17248).
++ * The parsing itself is radv_wddm2_caps.c (no Windows dependencies, host-testable).
+  */
+ static bool
+ radv_wddm2_try_bc250(struct radv_wddm2_winsys *ws, struct drm_amdgpu_info_device *dev,
+                      struct drm_amdgpu_memory_info *mem, bool compiler_compat_mode)
+ {
+-   struct radeon_info *info = &ws->gpu_info;
+-   uint8_t blob[1472];
+-   struct amdgpu_gpu_info amdinfo = {0};
++   uint8_t blob[RADV_WDDM2_CAPS_SIZE_V3];
+    NTSTATUS status;
+-   uint32_t mask, i;
+-
+-   _Static_assert(sizeof(*dev) == 448, "BC-250 device blob is the kernel's 448-byte structure");
+-   /* ac_linux_drm.h's hw-ip struct drops the kernel's capabilities_flags, so it is not the
+-    * 40-byte record. The fields below are copied from those kernel offsets.
+-    */
+ 
+    status = query_adapter_info(ws, KMTQAITYPE_UMDRIVERPRIVATE, blob, sizeof(blob));
+-   if (!NT_SUCCESS(status) || bc250_rd32(blob, 0) != BC250_CAPS_MAGIC || bc250_rd32(blob, 4) < 3)
++   if (!NT_SUCCESS(status))
+       return false;
+-
+-   memcpy(dev, blob + BC250_OFF_DEVICE, sizeof(*dev));
+-   mem->vram.total_heap_size = bc250_rd64(blob, BC250_OFF_MEMORY + 0 * 32);
+-   mem->cpu_accessible_vram.total_heap_size = bc250_rd64(blob, BC250_OFF_MEMORY + 1 * 32);
+-   mem->gtt.total_heap_size = bc250_rd64(blob, BC250_OFF_MEMORY + 2 * 32);
+-
+-   info->drm_major = bc250_rd32(blob, BC250_OFF_DRM_MAJOR);
+-   info->drm_minor = bc250_rd32(blob, BC250_OFF_DRM_MAJOR + 4);
+-   info->drm_patchlevel = bc250_rd32(blob, BC250_OFF_DRM_MAJOR + 8);
+-   info->is_amdgpu = true;
+-   /* This is a winsys VA policy, not a hardware capability. The reference
+-    * blob carries Linux's high VA aperture; WDDM allocates 32-bit BOs in
+-    * RADV_WDDM2_32BIT_HEAP_START. Shader pointer expansion must match it. */
+-   info->address32_hi = RADV_WDDM2_32BIT_HEAP_START >> 32;
+-   info->userq_ip_mask = 0;
+-
+-   mask = bc250_rd32(blob, BC250_OFF_HW_IP_MASK);
+-   for (i = 0; i < 10 && i < AMD_NUM_IP_TYPES; i++) {
+-      struct drm_amdgpu_info_hw_ip ip;
+-      uint32_t base;
+-      if (!(mask & (1u << i)))
+-         continue;
+-      base = BC250_OFF_HW_IP + i * 40u;
+-      memset(&ip, 0, sizeof(ip));
+-      ip.hw_ip_version_major = bc250_rd32(blob, base + 0);
+-      ip.hw_ip_version_minor = bc250_rd32(blob, base + 4);
+-      /* kernel +8 is capabilities_flags (u64); Mesa's struct has no such field */
+-      ip.ib_start_alignment = bc250_rd32(blob, base + 16);
+-      ip.ib_size_alignment = bc250_rd32(blob, base + 20);
+-      ip.available_rings = bc250_rd32(blob, base + 24);
+-      ip.ip_discovery_version = bc250_rd32(blob, base + 28);
+-      if (ac_fill_hw_ip_info(info, dev, i, &ip))
+-         info->ip[i].num_instances = bc250_rd32(blob, BC250_OFF_HW_IP_INST + i * 4);
+-   }
+-   for (i = 0; i < 10 && i < AMD_NUM_IP_TYPES; i++)
+-      info->max_submitted_ibs[i] = bc250_rd32(blob, BC250_OFF_MAX_IBS + i * 4);
+-
+-   info->me_fw_version = bc250_rd32(blob, BC250_OFF_FW_ME);
+-   info->me_fw_feature = bc250_rd32(blob, BC250_OFF_FW_ME + 4);
+-   info->pfp_fw_version = bc250_rd32(blob, BC250_OFF_FW_PFP);
+-   info->pfp_fw_feature = bc250_rd32(blob, BC250_OFF_FW_PFP + 4);
+-   info->mec_fw_version = bc250_rd32(blob, BC250_OFF_FW_MEC);
+-   info->mec_fw_feature = bc250_rd32(blob, BC250_OFF_FW_MEC + 4);
+-
+-   if (!ac_identify_chip(info, dev)) {
+-      fprintf(stderr, "bc250: ac_identify_chip refused the caps blob\n");
++   if (!radv_wddm2_caps_parse(blob, sizeof(blob), compiler_compat_mode, &ws->gpu_info, dev, mem,
++                              &ws->submittable_node_mask))
+       return false;
+-   }
+-
+-   ac_fill_memory_info(info, dev, mem);
+-   ac_fill_hw_info(info, dev);
+-   amdinfo.gb_addr_cfg = bc250_rd32(blob, BC250_OFF_GB_ADDR);
+-   amdinfo.mc_arb_ramcfg = bc250_rd32(blob, BC250_OFF_MC_ARB);
+-   ac_fill_tiling_info(info, &amdinfo);
+-   ac_fill_feature_info(info, dev);
+-   ac_fill_bug_info(info);
+-   ac_fill_tess_info(info);
+-   ac_fill_compiler_info(info, dev, compiler_compat_mode);
+-   ac_fill_raster_config(info);
+-   ac_fill_scratch_info(info);
+-
+-   /* Native paired-view controls pass (E33). Sparse remains experimental
+-    * until shader/image and queued PTE relocation coverage is complete. */
+-   info->address_prt_wa_control_bit = RADV_WDDM2_PRT_CONTROL_BIT;
+-   info->has_sparse = false;
+-   info->has_vm_always_valid = true;
+-   info->has_timeline_syncobj = true;
+-   info->spi_cu_en = ~0u;
+-   info->pcie_gen = dev->pcie_gen;
+-   info->pcie_num_lanes = dev->pcie_num_lanes;
+-   info->max_gflops = (info->gfx_level >= GFX11 ? 256 : 128) * info->num_cu * info->max_gpu_freq_mhz / 1000;
+ 
+    ws->bc250 = true;
+-   fprintf(stderr, "bc250: caps blob, device 0x%x family %u gfx %u\n", dev->device_id, info->family,
+-           info->gfx_level);
++   fprintf(stderr, "radv-wddm2: caps blob, device 0x%x, %s, gfx_level enum %u\n", dev->device_id,
++           ac_get_family_name(ws->gpu_info.family), ws->gpu_info.gfx_level);
+    return true;
+ }
+ 
++/* See radv_wddm2_bo.h for the layout. Needs gpu_info (gfx_level, virtual_address_max). */
++static void
++radv_wddm2_va_layout_init(struct radv_wddm2_winsys *ws)
++{
++   if (ws->gpu_info.gfx_level >= GFX9) {
++      ws->va.prt_mask = 1ull << RADV_WDDM2_GFX9_PRT_CONTROL_BIT;
++      ws->va.replay_start = RADV_WDDM2_GFX9_REPLAY_HEAP_START;
++      ws->va.limit = ws->va.prt_mask;
++   } else {
++      uint64_t top = 1ull << RADV_WDDM2_GFX6_VA_BITS;
++      /* virtual_address_max is exclusive in amdgpu (AMDGPU_INFO_DEV_INFO). */
++      if (ws->gpu_info.virtual_address_max &&
++          ws->gpu_info.virtual_address_max < top)
++         top = ws->gpu_info.virtual_address_max & ~(RADV_WDDM2_REPLAY_HEAP_SIZE - 1);
++      assert(top >= RADV_WDDM2_HEAP_START + 2 * RADV_WDDM2_REPLAY_HEAP_SIZE);
++      ws->va.prt_mask = 0;
++      ws->va.replay_start = top - RADV_WDDM2_REPLAY_HEAP_SIZE;
++      ws->va.limit = top;
++   }
++   ws->va.replay_end = ws->va.replay_start + RADV_WDDM2_REPLAY_HEAP_SIZE;
++   /* GFX6-8: RADV's own bound for capture/replay addresses must not exceed the 40-bit VM. */
++   if (ws->gpu_info.gfx_level < GFX9)
++      ws->gpu_info.virtual_address_max = ws->va.limit;
++}
++
+ static NTSTATUS
+ radv_wddm2_fill_gpu_info(struct radv_wddm2_winsys *ws,
+                          const struct vk_dx_adapter_info *adapter_info, bool compiler_compat_mode)
+@@ -855,7 +775,8 @@ radv_wddm2_winsys_create(const struct vk_dx_adapter_info *adapter_info,
+       /* The render-adapter string is "Microsoft Basic Display Adapter". The part's
+        * name is not in that query. The Linux ICD reports AMD BC-250.
+        */
+-      snprintf(ws->gpu_info.marketing_name, sizeof(ws->gpu_info.marketing_name), "AMD BC-250");
++      snprintf(ws->gpu_info.marketing_name, sizeof(ws->gpu_info.marketing_name), "%s",
++               ws->gpu_info.family == CHIP_LIVERPOOL ? "AMD Liverpool (PlayStation 4)" : "AMD BC-250");
+    } else if (!NT_SUCCESS(status)) {
+       fprintf(stderr, "Can't query marketing name\n");
+       result = VK_ERROR_INITIALIZATION_FAILED;
+@@ -907,6 +828,7 @@ radv_wddm2_winsys_create(const struct vk_dx_adapter_info *adapter_info,
+ 
+    /* R1-c: no VA heaps of our own any more. The OS places every range (radv_wddm2_winsys.h). */
+    simple_mtx_init(&ws->null_prt.lock, mtx_plain);
++   radv_wddm2_va_layout_init(ws);
+ 
+    ws->base.destroy = radv_wddm2_winsys_destroy;
+    ws->base.query_info = radv_wddm2_winsys_query_info;
+diff --git a/src/amd/vulkan/winsys/wddm2/radv_wddm2_winsys.h b/src/amd/vulkan/winsys/wddm2/radv_wddm2_winsys.h
+index 1779472b..e908b5dd 100644
+--- a/src/amd/vulkan/winsys/wddm2/radv_wddm2_winsys.h
++++ b/src/amd/vulkan/winsys/wddm2/radv_wddm2_winsys.h
+@@ -70,6 +70,15 @@ struct radv_wddm2_winsys {
+    bool dump_ibs;
+    bool bc250_trace_submits; /* optional hot-path diagnostic output */
+    bool bc250; /* caps blob was ours; allocate/context/submit use the BC2* contract */
++   uint32_t submittable_node_mask; /* caps v3: WDDM nodes a UMD may submit to (bit 0 = GFX) */
++
++   /* Per-chip GPU VA layout, see radv_wddm2_bo.h. */
++   struct {
++      uint64_t replay_start; /* end of the general heap */
++      uint64_t replay_end;
++      uint64_t prt_mask;     /* sparse alias bit, 0 when there is no alias view */
++      uint64_t limit;        /* first address no BO may reach (exclusive end of usable VA) */
++   } va;
+ 
+    uint32_t adapter_h;
+    LUID adapter_luid;
+diff --git a/src/vulkan/wsi/wsi_common.h b/src/vulkan/wsi/wsi_common.h
+index 2082bd30..2f9536d8 100644
+--- a/src/vulkan/wsi/wsi_common.h
++++ b/src/vulkan/wsi/wsi_common.h
+@@ -55,6 +55,8 @@ struct driOptionCache;
+ 
+ #define VK_ICD_WSI_PLATFORM_MAX (VK_ICD_WSI_PLATFORM_METAL + 1)
+ 
++struct wsi_swapchain;
++
+ struct wsi_device {
+    /* Allocator for the instance */
+    VkAllocationCallbacks instance_alloc;

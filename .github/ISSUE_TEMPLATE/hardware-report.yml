@@ -1,0 +1,30 @@
+name: Hardware test report
+description: Tried PS4-EDK2 on your console? Tell us how far it got (Phat / Pro reports especially welcome).
+labels: [hardware-report]
+body:
+  - type: input
+    id: model
+    attributes: {label: Model, description: "CUH-xxxx (on the label under the console)", placeholder: CUH-7216B}
+    validations: {required: true}
+  - type: input
+    id: fw
+    attributes: {label: System software version, placeholder: "12.50"}
+    validations: {required: true}
+  - type: input
+    id: release
+    attributes: {label: PS4-EDK2 release, placeholder: v1.0.0}
+  - type: dropdown
+    id: stage
+    attributes:
+      label: How far did it get?
+      options:
+        - 42EDK II does not start
+        - Boot sent, black screen / back to Orbis
+        - UEFI logo shown
+        - Setup / UEFI Shell works
+        - Windows setup starts
+        - Windows installed and boots
+    validations: {required: true}
+  - type: textarea
+    id: details
+    attributes: {label: Details, description: "What worked, what did not. Photos of the screen or a UART log help a lot."}

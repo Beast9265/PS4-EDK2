@@ -1,0 +1,576 @@
+name: build
+
+# Builds the UEFI firmware (EDK2 Universal Payload + phase4), the ps4-uefi boot
+# payload with phase4 embedded, and the 42EDK II .pkg.  A tag v* publishes a
+# GitHub release; 42EDK II's "Update from network" downloads ps4-uefi.bin from
+# releases/latest/download/.
+
+# No pull_request trigger on purpose: the jobs run on our self-hosted runners, and on a
+# public repository a fork's pull request would run its code on those machines.
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      gpu_kernel_only:
+        description: Check the GPU kernel driver without the graphics DLLs
+        type: boolean
+        default: false
+      gpu_only:
+        description: Build GPU components on Linux (accept Microsoft SDK and CRT licenses via xwin)
+        type: boolean
+        default: false
+      dashboard_only:
+        description: Build only the Windows dashboard
+        type: boolean
+        default: false
+      package_only:
+        description: Build just the app with the pinned firmware
+        type: boolean
+        default: false
+      repeat_update:
+        description: Build and publish the isolated 42EDK II update test prerelease
+        type: boolean
+        default: false
+      cks:
+        description: Also build the CKS-signed driver package (as a workflow artifact)
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+env:
+  EDK2_TAG: edk2-stable202611
+  OO_TAG: v0.5.4
+
+jobs:
+  scope:
+    runs-on: [self-hosted, Linux]
+    outputs:
+      pkg: ${{ steps.select.outputs.pkg }}
+    steps:
+      - uses: actions/checkout@v4
+        if: github.event_name == 'push' && github.ref_type == 'branch'
+        with:
+          fetch-depth: 2
+      - id: select
+        env:
+          BEFORE: ${{ github.event.before }}
+          APP_ONLY: ${{ inputs.package_only || inputs.repeat_update }}
+        run: |
+          pkg=false
+          if [[ "$GITHUB_REF_TYPE" == branch ]]; then
+            if [[ "$APP_ONLY" == true ]]; then
+              pkg=true
+            elif [[ "$GITHUB_EVENT_NAME" == push && "$BEFORE" != 0000000000000000000000000000000000000000 ]]; then
+              git cat-file -e "$BEFORE^{commit}" 2>/dev/null || git fetch --no-tags --depth=1 origin "$BEFORE" || true
+              if git diff --quiet "$BEFORE" "$GITHUB_SHA" -- . ':(exclude)4edk2/**'; then pkg=true; fi
+            fi
+          fi
+          echo "pkg=$pkg" >> "$GITHUB_OUTPUT"
+
+  build:
+    if: inputs.gpu_kernel_only != true && inputs.gpu_only != true && inputs.dashboard_only != true
+    needs: scope
+    env:
+      PKG_ONLY: ${{ needs.scope.outputs.pkg }}
+      REPEAT_UPDATE: ${{ inputs.repeat_update && github.ref_type == 'branch' && '1' || '0' }}
+    runs-on: [self-hosted, Linux]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: ${{ needs.scope.outputs.pkg == 'true' && 'false' || 'recursive' }}
+          clean: true
+
+      - name: Packages
+        run: |
+          PKGS="build-essential nasm acpica-tools uuid-dev python3 clang lld llvm openssl"
+          dpkg -s $PKGS >/dev/null 2>&1 || (sudo apt-get -o DPkg::Lock::Timeout=120 update && sudo apt-get -o DPkg::Lock::Timeout=120 install -y $PKGS)
+
+      - name: EDK2 source
+        if: env.PKG_ONLY != 'true'
+        run: |
+          rm -rf edk2
+          git clone --depth 1 -b "$EDK2_TAG" https://github.com/tianocore/edk2.git edk2
+          cd edk2
+          git submodule update --init --depth 1
+          git apply ../patches/edk2/ps4-edk2.patch
+          make -C BaseTools -j"$(nproc)"
+
+      - name: fTPM EK CA
+        if: env.PKG_ONLY != 'true'
+        env:
+          TPM_CA_TGZ: ${{ secrets.TPM_CA_TGZ }}
+        run: |
+          # The CA keys never live in the repository.  With the secret (base64
+          # tar.gz of Ps4Pkg/TpmCa) every release signs EK certificates with the
+          # same CA; without it a throw-away CA is made for this build.
+          if [ -n "$TPM_CA_TGZ" ]; then
+            echo "$TPM_CA_TGZ" | base64 -d | tar -xz -C Ps4Pkg/TpmCa
+          else
+            rm -f Ps4Pkg/TpmCa/root.crt Ps4Pkg/TpmCa/issuing.crt
+            ./tools/mk-tpm-ca.sh
+          fi
+
+      - name: UEFI (Universal Payload)
+        if: env.PKG_ONLY != 'true'
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            export PS4_VERSION="$GITHUB_REF_NAME"
+          else
+            export PS4_VERSION="dev-${GITHUB_SHA:0:8}"
+          fi
+          ./build-upl.sh || { tail -50 upl-build.log; exit 1; }
+
+      - name: phase4
+        if: env.PKG_ONLY != 'true'
+        run: make -C phase4 clean && make -C phase4 build/upl.h && make -C phase4 -j"$(nproc)" build/payload.bin build/bzImage
+
+      - name: ps4-uefi boot payload
+        if: env.PKG_ONLY != 'true'
+        run: ./payload/build.sh
+
+      - name: Fetch pinned firmware for app-only builds
+        if: env.PKG_ONLY == 'true'
+        run: |
+          mkdir -p payload/linux/payloads
+          cd payload/linux/payloads
+          curl -fsSL --retry 3 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/v0.0.3-test/ps4-uefi.bin" -o ps4-uefi.bin
+          echo 'da9413dcfa62612bf509174efa5a0ab847a88117a63429cb0020383180a45c06  ps4-uefi.bin' | sha256sum -c -
+
+      - name: OpenOrbis toolchain
+        run: |
+          rm -rf tools/oo ssl ssl.deb
+          mkdir -p tools/oo/OpenOrbis tools/oo/ssl11
+          curl -fsSL "https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/download/$OO_TAG/toolchain-llvm-18.tar.gz" \
+            | tar -xz -C tools/oo/OpenOrbis
+          TC=$(dirname "$(find tools/oo/OpenOrbis -type f -name link.x | head -1)")
+          echo "OO_TOOLCHAIN=$(realpath "$TC")" >> "$GITHUB_ENV"
+          # PkgTool.Core needs OpenSSL 1.1
+          curl -fsSL -o ssl.deb http://archive.ubuntu.com/ubuntu/pool/main/o/openssl/libssl1.1_1.1.1f-1ubuntu2_amd64.deb
+          dpkg-deb -x ssl.deb ssl && cp ssl/usr/lib/x86_64-linux-gnu/lib*.so.1.1 tools/oo/ssl11/
+
+      - name: Select application verification key
+        env:
+          RELEASE_KEY: ${{ github.ref_type == 'tag' && secrets.MANAGER_ED25519_PEM || '' }}
+        run: |
+          make -C 4edk2 clean
+          mkdir -p 4edk2/build
+          umask 077
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            test -n "$RELEASE_KEY" || { echo "Missing MANAGER_ED25519_PEM"; exit 1; }
+            printf '%s\n' "$RELEASE_KEY" | openssl pkey -pubout -outform DER > 4edk2/build/public.der
+            python3 4edk2/tools/app_index.py header 4edk2/build/public.der 4edk2/build/release_key.h
+          else
+            openssl genpkey -algorithm ED25519 -out "$RUNNER_TEMP/app-$GITHUB_RUN_ID.pem"
+            python3 4edk2/tools/app_index.py public "$RUNNER_TEMP/app-$GITHUB_RUN_ID.pem" 4edk2/build/release_key.h
+          fi
+
+      - name: 42EDK II package
+        run: |
+          mkdir -p 4edk2/assets
+          cp payload/linux/payloads/ps4-uefi.bin 4edk2/assets/ps4-uefi.bin
+          # A release tag vX.Y.Z is the package's APP_VER X.YZ (v1.0.0 -> 1.00, v1.2.3 -> 1.23).
+          # Other builds: a monotonic one from the run number, for testing updates.
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" =~ ^v([0-9]{1,2})\.([0-9])\.([0-9])$ ]]; then
+            version="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}${BASH_REMATCH[3]}"
+          else
+            build=$((120 + GITHUB_RUN_NUMBER))
+            (( build <= 9999 ))
+            printf -v version '%d.%02d' "$((build / 100))" "$((build % 100))"
+          fi
+          if [[ "$REPEAT_UPDATE" == 1 ]]; then version=1.20; fi
+          make -C 4edk2 TOOLCHAIN="$OO_TOOLCHAIN" VERSION="$version" REPEAT_UPDATE="$REPEAT_UPDATE" TEST_TAG="update-test-$GITHUB_RUN_NUMBER"
+          echo "APP_VER=$version" >> "$GITHUB_ENV"
+
+      - name: Collect
+        run: |
+          rm -rf out && mkdir -p out
+          cp payload/linux/payloads/ps4-uefi.bin out/
+          cp 4edk2/*.pkg 4edk2/build/42edk2.self out/
+          if [[ "$PKG_ONLY" != true ]]; then cp phase4/build/bzImage out/phase4-bzImage; fi
+          tag=v0.0.0-dev
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then tag="$GITHUB_REF_NAME"; fi
+          if [[ "$REPEAT_UPDATE" == 1 ]]; then
+            # Advertise a newer release without changing the package or its SFO.
+            APP_VER=1.21
+            tag=v0.0.3-test
+          fi
+          title="PS4-EDK2 $tag"
+          if [[ "$REPEAT_UPDATE" == 1 ]]; then title="42EDK II $APP_VER / 42UEFI $tag (update test $GITHUB_RUN_NUMBER)"; fi
+          python3 4edk2/tools/update_manifest.py "$tag" "$APP_VER" out "$title"
+          echo "RELEASE_TITLE=$title" >> "$GITHUB_ENV"
+          cc -O2 -c 4edk2/src/vendor/sha256.c -o sha256-test.o
+          c++ -std=c++17 -O2 4edk2/tests/update.cpp 4edk2/src/app/update.cpp sha256-test.o -o check-update
+          ./check-update out/42edk2-update.txt out/ps4-uefi.bin out/*.pkg
+          ./check-update out/42edk2-update-v2.txt out/ps4-uefi.bin out/*.pkg "$title"
+
+      - name: Sign manager index
+        env:
+          RELEASE_KEY: ${{ github.ref_type == 'tag' && secrets.MANAGER_ED25519_PEM || '' }}
+        run: |
+          channel=stable
+          if [[ "$REPEAT_UPDATE" == 1 ]]; then channel="update-test-$GITHUB_RUN_NUMBER"; fi
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            printf '%s\n' "$RELEASE_KEY" | python3 4edk2/tools/app_index.py sign /dev/stdin out "$channel"
+          else
+            python3 4edk2/tools/app_index.py sign "$RUNNER_TEMP/app-$GITHUB_RUN_ID.pem" out "$channel"
+          fi
+
+      - name: Remove temporary signing key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/app-$GITHUB_RUN_ID.pem"
+
+      - name: Verify and stage signed application
+        run: |
+          channel=stable
+          if [[ "$REPEAT_UPDATE" == 1 ]]; then channel="update-test-$GITHUB_RUN_NUMBER"; fi
+          bash 4edk2/tests/manager.sh out "$channel"
+          cd out && sha256sum * > SHA256SUMS && cat SHA256SUMS
+          STAGE="$HOME/artifacts/ps4-edk2/${{ github.run_id }}"
+          mkdir -p "$STAGE"
+          cp -a * "$STAGE/"
+          if [[ "$PKG_ONLY" != true ]]; then ln -sfn "$STAGE" "$HOME/artifacts/ps4-edk2/latest"; fi
+          find "$HOME/artifacts/ps4-edk2" -mindepth 1 -maxdepth 1 -type d -mtime +3 -exec rm -rf {} + 2>/dev/null || true
+
+      - name: Publish isolated update test
+        if: env.REPEAT_UPDATE == '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd out
+          sha256sum 42edk2-update*.txt 42edk2-app-v1.bin 42edk2.self *.pkg ps4-uefi.bin > SHA256SUMS
+          gh release create "update-test-$GITHUB_RUN_NUMBER" --target "$GITHUB_SHA" --prerelease --latest=false \
+            --title "$RELEASE_TITLE" \
+            --notes-file ../docs/release-notes/update-test-1.md \
+            42edk2-update*.txt 42edk2-app-v1.bin 42edk2.self *.pkg ps4-uefi.bin SHA256SUMS
+
+  gpu:
+    # also in every release (a v* tag): the GPU driver belongs in the driver packages
+    if: inputs.gpu_only || inputs.gpu_kernel_only || (github.event_name == 'push' && github.ref_type == 'tag')
+    runs-on: [self-hosted, Linux]
+    permissions:
+      # the package goes to the Windows job through a draft release (see "Hand over")
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build GPU kernel driver
+        if: inputs.gpu_kernel_only
+        working-directory: windows/ps4gpu
+        run: |
+          export AMDGPU_WDDM="$RUNNER_TEMP/amdgpu-wddm-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          git init -q "$AMDGPU_WDDM"
+          git -C "$AMDGPU_WDDM" fetch --depth=1 https://github.com/D-Ogi/amdgpu-wddm.git d58af2be9cc84e4f09ebdc28d1f7a3573ba4ae9e
+          git -C "$AMDGPU_WDDM" checkout -q --detach FETCH_HEAD
+          ./build.sh --apply
+          ./build.sh --kernel-only
+      - name: Build GPU package
+        if: inputs.gpu_kernel_only != true
+        working-directory: windows/ps4gpu
+        run: |
+          bash ci-build.sh
+          test -z "$(find out/package -iname '*.bin' -print -quit)"
+      # Hand over: the account's artifact storage is full, so the unsigned package reaches the Windows job as the
+      # asset of a draft release (drafts make no tag and are seen only by the repository's writers); the Windows
+      # job deletes it once it has the files.
+      - name: Hand over the GPU package
+        if: inputs.gpu_kernel_only != true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          command -v gh >/dev/null || (sudo apt-get update && sudo apt-get install -y gh)
+          tar -C windows/ps4gpu/out -czf "$RUNNER_TEMP/ps4gpu-unsigned.tgz" package
+          sha256sum "$RUNNER_TEMP/ps4gpu-unsigned.tgz"
+          gh release delete "ci-gpu-$GITHUB_RUN_ID" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "ci-gpu-$GITHUB_RUN_ID" "$RUNNER_TEMP/ps4gpu-unsigned.tgz" --draft \
+            --title "CI hand-over $GITHUB_RUN_ID (temporary)" --notes "Deleted by the windows-drivers job." --target "$GITHUB_SHA"
+
+  windows-drivers:
+    needs: [scope, gpu]
+    if: >-
+      always() && !cancelled() && needs.scope.result == 'success' &&
+      inputs.gpu_kernel_only != true && inputs.dashboard_only != true && needs.scope.outputs.pkg != 'true' &&
+      ((needs.gpu.result == 'success') || (!(inputs.gpu_only || (github.event_name == 'push' && github.ref_type == 'tag')) && needs.gpu.result == 'skipped'))
+    # Kernel drivers for Windows on the PS4, built and signed on a GitHub-hosted Windows runner: a fresh VM for
+    # every run, so what gets signed was built in a clean machine (clang-cl + lld-link against the WDK / SDK
+    # NuGet packages; the scripts are the same as on Linux).
+    #   PS4-Windows-Drivers.zip      unsigned: the install scripts sign on the PS4, which runs in test-signing mode
+    #   PS4-Windows-Drivers-CKS.zip  signed with PS4DrvSign, for Secure Boot without test-signing
+    #                                (tags once the variable CKS_RELEASE is 'true', or the cks input; tools/cks/README.md)
+    # Only the signing certificate's PFX is a secret here.  The PK, KEK and driver root CA keys never come to CI:
+    # SiPolicy.p7b is signed offline and committed as tools/cks/SiPolicy.p7b.
+    # ps4gpu uses a separate Linux build with Mesa, DXVK and vkd3d-proton.
+    runs-on: [self-hosted, Windows]
+    env:
+      WDK_VER: 10.0.26100.6584
+      CKS: ${{ ((startsWith(github.ref, 'refs/tags/v') && vars.CKS_RELEASE == 'true') || inputs.cks) && '1' || '' }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/wdk
+          key: wdk-${{ env.WDK_VER }}
+
+      - name: WDK / SDK
+        shell: powershell -NoProfile -ExecutionPolicy Bypass -File {0}
+        run: |
+          $ProgressPreference = 'SilentlyContinue'
+          # winget's LLVM does not add itself to PATH; nor is Git's bash always on the service's PATH
+          foreach ($b in "$env:ProgramFiles\LLVM\bin", "$env:ProgramFiles\Git\bin") {
+              if (Test-Path $b) { $env:PATH = "$b;$env:PATH"; Add-Content $env:GITHUB_PATH $b }
+          }
+          $W = Join-Path $HOME 'wdk'
+          $V = '10.0.26100.0'
+          if (-not (Test-Path "$W/.ready-$env:WDK_VER")) {
+              Remove-Item $W -Recurse -Force -ErrorAction SilentlyContinue
+              foreach ($p in 'microsoft.windows.wdk.x64', 'microsoft.windows.sdk.cpp') {
+                  $zip = Join-Path $env:RUNNER_TEMP "$p.zip"
+                  Invoke-WebRequest "https://api.nuget.org/v3-flatcontainer/$p/$env:WDK_VER/$p.$env:WDK_VER.nupkg" -OutFile $zip
+                  Expand-Archive $zip -DestinationPath "$W/$p"
+                  Remove-Item $zip
+                  # the include and lib directories are named after the SDK build, not the package version
+                  foreach ($k in 'Include', 'Lib') {
+                      $d = "$W/$p/c/$k"
+                      if ((Test-Path $d) -and -not (Test-Path "$d/$V")) {
+                          $real = Get-ChildItem $d -Directory | Where-Object Name -like '10.*' | Select-Object -First 1
+                          Rename-Item $real.FullName $V
+                      }
+                  }
+              }
+              New-Item "$W/.ready-$env:WDK_VER" -ItemType File | Out-Null
+          }
+          clang-cl --version
+          lld-link --version
+
+      - name: Build
+        env:
+          # a release must pin the Wi-Fi/BT firmware's SHA-256 into ps4sdio.sys
+          REQUIRE_FW_PIN: ${{ startsWith(github.ref, 'refs/tags/v') && '1' || '' }}
+        run: |
+          set -e
+          # Git Bash turns arguments like /c or /O2 into paths for native programs: not for clang-cl and lld-link.
+          # So no conversion, and the WDK path written the Windows way (C:/Users/...)
+          export MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*'
+          export WDK="$(cygpath -m ~/wdk)"
+          # Marvell SD8897 Wi-Fi/BT firmware (linux-firmware, redistributable: LICENCE.Marvell): fetched before the
+          # build, so the file that is packaged is the file whose hash ps4sdio checks
+          mkdir -p fw
+          curl -fsSL -o fw/sd8897_uapsta.bin https://gitlab.com/kernel-firmware/linux-firmware/-/raw/main/mrvl/sd8897_uapsta.bin
+          curl -fsSL -o fw/LICENCE.Marvell https://gitlab.com/kernel-firmware/linux-firmware/-/raw/main/LICENSES/LICENCE.Marvell
+          # Windows' file system ignores case, so no header needs linking; ps4wlan's fixcase.sh still has to make
+          # out/kmdf (the copy of wdfdevice.h that clang accepts)
+          windows/ps4gbe/build.sh
+          FW="$PWD/fw/sd8897_uapsta.bin" windows/ps4sdio/build.sh
+          windows/ps4wdi/build.sh
+          windows/ps4wlan/fixcase.sh
+          windows/ps4wlan/build.sh
+          windows/ps4cks/build.sh
+
+      - name: Take over the GPU package
+        if: (inputs.gpu_only || (github.event_name == 'push' && github.ref_type == 'tag'))
+        shell: powershell -NoProfile -ExecutionPolicy Bypass -File {0}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+          $h = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github+json' }
+          $api = "https://api.github.com/repos/$env:GITHUB_REPOSITORY"
+          # a draft has no tag to look it up by: find it in the list
+          $tag = "ci-gpu-$env:GITHUB_RUN_ID"
+          $rel = (Invoke-RestMethod -Headers $h "$api/releases?per_page=100") | Where-Object { $_.draft -and $_.tag_name -eq $tag } | Select-Object -First 1
+          if (-not $rel) { throw "no draft release $tag" }
+          $asset = $rel.assets | Where-Object name -eq 'ps4gpu-unsigned.tgz' | Select-Object -First 1
+          if (-not $asset) { throw "$tag has no ps4gpu-unsigned.tgz" }
+          $tgz = Join-Path $env:RUNNER_TEMP 'ps4gpu-unsigned.tgz'
+          $hd = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/octet-stream' }
+          Invoke-WebRequest -UseBasicParsing -Headers $hd -Uri $asset.url -OutFile $tgz
+          "sha256 $((Get-FileHash $tgz -Algorithm SHA256).Hash.ToLower())"
+          New-Item windows/ps4gpu/out -ItemType Directory -Force | Out-Null
+          Remove-Item windows/ps4gpu/out/package -Recurse -Force -ErrorAction SilentlyContinue
+          & "$env:SystemRoot\System32\tar.exe" -C windows/ps4gpu/out -xzf $tgz
+          if ($LASTEXITCODE -ne 0) { throw 'tar failed' }
+          if (-not (Test-Path windows/ps4gpu/out/package/ps4gpu.sys)) { throw 'ps4gpu.sys is not in the hand-over' }
+          Invoke-RestMethod -Method Delete -Headers $h "$api/releases/$($rel.id)" | Out-Null
+          "took over $tag and deleted it"
+
+      - name: Package
+        env:
+          WITH_GPU: ${{ (inputs.gpu_only || (github.event_name == 'push' && github.ref_type == 'tag')) && '1' || '' }}
+        shell: powershell -NoProfile -ExecutionPolicy Bypass -File {0}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $Z = 'PS4-Windows-Drivers'
+          New-Item "$Z/tools", "$Z/installer", out -ItemType Directory -Force | Out-Null
+          foreach ($d in 'ps4gbe', 'ps4sdio', 'ps4wdi', 'ps4wlan') {
+              New-Item "$Z/$d" -ItemType Directory | Out-Null
+              Copy-Item "windows/$d/out/$d.sys", "windows/$d/$d.inf", "windows/$d/install.ps1", "windows/$d/install.cmd" "$Z/$d/"
+          }
+          Copy-Item fw/sd8897_uapsta.bin, fw/LICENCE.Marvell "$Z/ps4sdio/"
+          Copy-Item windows/tools/Check-PS4SDIO.ps1, windows/tools/testsign.cmd, windows/tools/wu-pause.cmd, windows/tools/wu-resume.cmd "$Z/tools/"
+          Copy-Item windows/installer/autounattend.xml "$Z/installer/"
+          Copy-Item docs/windows-install.md "$Z/README.md"
+          Copy-Item THIRD-PARTY.md "$Z/"
+
+          if ($env:WITH_GPU) {
+              $gpu = 'windows/ps4gpu/out/package'
+              if (Get-ChildItem $gpu -Recurse -Include *.bin,*.cat) { throw 'Unexpected firmware or existing catalog' }
+              $files = (Get-Content windows/ps4gpu/ps4gpu.inf -Raw) -split '(?m)^\[Ps4Gpu_Files\]\s*$', 2
+              if ($files.Count -ne 2) { throw 'Missing GPU file list' }
+              foreach ($line in ($files[1] -split '\r?\n')) {
+                  $name = $line.Trim()
+                  if ($name.StartsWith('[')) { break }
+                  if (!$name -or $name.StartsWith(';')) { continue }
+                  if (!(Test-Path -LiteralPath "$gpu/$name" -PathType Leaf)) { throw "Missing GPU component $name" }
+              }
+              Copy-Item $gpu "$Z/ps4gpu" -Recurse
+          }
+
+          # the CKS package: the same files, signed, without the test-signing route
+          if ($env:CKS) {
+              $C = 'PS4-Windows-Drivers-CKS'
+              Copy-Item $Z $C -Recurse
+              Remove-Item "$C/tools/testsign.cmd", "$C/installer/autounattend.xml"
+              Copy-Item windows/installer/autounattend-cks.xml "$C/installer/autounattend.xml"
+              New-Item "$C/cks" -ItemType Directory | Out-Null
+              Copy-Item tools/cks/SiPolicy.p7b, tools/cks/Install-Ps4SiPolicy.ps1, tools/cks/Recover-Ps4Cks.cmd, tools/cks/README.md "$C/cks/"
+              # Windows 10: turns CKS on (unofficial) and keeps it on; Sign-Ps4Drivers signs ps4cks.sys like the others
+              New-Item "$C/ps4cks" -ItemType Directory | Out-Null
+              Copy-Item windows/ps4cks/out/ps4cks.sys, windows/ps4cks/ps4cks.inf, windows/ps4cks/Enable-Ps4Cks.ps1, `
+                  windows/ps4cks/enable.cmd, windows/ps4cks/Check-Ps4Cks.ps1 "$C/ps4cks/"
+              # install.ps1 trusts the issuer and the signer from these, next to it
+              foreach ($d in (Get-ChildItem $C -Directory -Filter 'ps4*').Name) {
+                  Copy-Item Ps4Pkg/SecureBootKeys/PS4DrvRoot.crt, Ps4Pkg/SecureBootKeys/PS4DrvSign.crt "$C/$d/"
+              }
+          }
+
+      - name: Sign (CKS)
+        if: env.CKS == '1'
+        shell: powershell -NoProfile -ExecutionPolicy Bypass -File {0}
+        env:
+          PS4_SIGN_PFX_B64: ${{ secrets.PS4_SIGN_PFX_B64 }}
+          PS4_SIGN_PFX_PASSWORD: ${{ secrets.PS4_SIGN_PFX_PASSWORD }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:PS4_SIGN_PFX_B64 -or -not $env:PS4_SIGN_PFX_PASSWORD) { throw 'Missing PS4_SIGN_PFX_B64 / PS4_SIGN_PFX_PASSWORD' }
+          foreach ($f in 'Ps4Pkg/SecureBootKeys/PS4DrvRoot.crt', 'tools/cks/SiPolicy.p7b') {
+              if (-not (Test-Path $f)) { throw "missing $f (see tools/cks/README.md)" }
+          }
+          # the chain up to PS4DrvRoot, so the signatures verify on this machine
+          Import-Certificate Ps4Pkg/SecureBootKeys/PS4DrvRoot.crt -CertStoreLocation Cert:\LocalMachine\Root | Out-Null
+          $pfx = Join-Path $env:RUNNER_TEMP 'PS4DrvSign.pfx'
+          [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:PS4_SIGN_PFX_B64))
+          try {
+              ./tools/cks/Sign-Ps4Drivers.ps1 -Release PS4-Windows-Drivers-CKS -Pfx $pfx -TimestampServer 'http://timestamp.digicert.com'
+          } finally {
+              Remove-Item $pfx -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Archive
+        shell: powershell -NoProfile -ExecutionPolicy Bypass -File {0}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sums = foreach ($Z in 'PS4-Windows-Drivers', 'PS4-Windows-Drivers-CKS') {
+              if (-not (Test-Path $Z)) { continue }
+              Compress-Archive $Z "out/$Z.zip"
+              "$((Get-FileHash "out/$Z.zip" -Algorithm SHA256).Hash.ToLower())  $Z.zip"
+          }
+          [IO.File]::WriteAllText("$PWD/out/SHA256SUMS-windows", ($sums -join "`n") + "`n")
+
+      # The account's artifact storage is full: the build stays on the runner PC (C:\ps4-builds\<run id>),
+      # and the release-windows job attaches it to the release from there
+      - name: Keep on the runner
+        shell: powershell -NoProfile -ExecutionPolicy Bypass -File {0}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $D = "C:\ps4-builds\$env:GITHUB_RUN_ID"
+          Remove-Item $D -Recurse -Force -ErrorAction SilentlyContinue
+          New-Item $D -ItemType Directory -Force | Out-Null
+          Copy-Item out/*.zip, out/SHA256SUMS-windows $D
+          Get-ChildItem $D | Format-Table Name, Length -AutoSize
+
+  # Run Slint build scripts on Linux and stage the Windows exe alongside the firmware.
+  dashboard:
+    needs: [scope, build]
+    if: always() && !cancelled() && !inputs.gpu_only && needs.scope.result == 'success' && (inputs.dashboard_only || (needs.build.result == 'success' && needs.scope.outputs.pkg != 'true'))
+    runs-on: [self-hosted, Linux]
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+      - name: Windows cross compiler
+        run: |
+          packages="gcc-mingw-w64-x86-64 llvm clang python3-pefile"
+          dpkg -s $packages >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y $packages)
+          export PATH="$HOME/.cargo/bin:$PATH"
+          if ! command -v rustup >/dev/null; then
+            curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path --default-toolchain none
+          fi
+          rustup toolchain install 1.100.1 --profile minimal --target x86_64-pc-windows-gnu
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Build and verify dashboard
+        working-directory: windows/dashboard
+        run: |
+          cargo +1.100.1 build --release --locked --target x86_64-pc-windows-gnu
+          exe=target/x86_64-pc-windows-gnu/release/ps4-dashboard.exe
+          /usr/bin/python3 check_exe.py "$exe"
+          stage="$HOME/artifacts/ps4-edk2/$GITHUB_RUN_ID"
+          mkdir -p "$stage"
+          cp "$exe" "$stage/42EDK2-Dashboard.exe"
+          cd "$stage"
+          sha256sum 42EDK2-Dashboard.exe | tee SHA256SUMS-dashboard
+
+  release:
+    if: >-
+      always() && !cancelled() && startsWith(github.ref, 'refs/tags/v') &&
+      needs.build.result == 'success' && needs.windows-drivers.result == 'success' && needs.dashboard.result == 'success'
+    needs: [build, windows-drivers, dashboard]
+    runs-on: [self-hosted, Linux]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          clean: true
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          command -v gh >/dev/null || (sudo apt-get update && sudo apt-get install -y gh)
+          rm -rf dl && mkdir -p dl
+          cp -a "$HOME/artifacts/ps4-edk2/${{ github.run_id }}"/* dl/
+          # the Windows packages (and SHA256SUMS-windows) are attached by release-windows
+          notes=docs/release-notes/${GITHUB_REF_NAME}.md
+          [ -f "$notes" ] || notes=/dev/null
+          gh release create "$GITHUB_REF_NAME" dl/* --title "PS4-EDK2 $GITHUB_REF_NAME" --notes-file "$notes"
+
+  release-windows:
+    if: always() && !cancelled() && needs.release.result == 'success' && startsWith(github.ref, 'refs/tags/v')
+    needs: [release]
+    runs-on: [self-hosted, Windows]
+    steps:
+      - name: Attach the Windows packages
+        shell: powershell -NoProfile -ExecutionPolicy Bypass -File {0}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+          $D = "C:\ps4-builds\$env:GITHUB_RUN_ID"
+          $h = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github+json' }
+          $rel = Invoke-RestMethod -Headers $h "https://api.github.com/repos/$env:GITHUB_REPOSITORY/releases/tags/$env:GITHUB_REF_NAME"
+          foreach ($f in Get-ChildItem $D -File) {
+              $old = $rel.assets | Where-Object name -eq $f.Name
+              if ($old) { Invoke-RestMethod -Method Delete -Headers $h $old.url | Out-Null }
+              $u = "https://uploads.github.com/repos/$env:GITHUB_REPOSITORY/releases/$($rel.id)/assets?name=$($f.Name)"
+              # curl.exe: PowerShell 5.1's Invoke-RestMethod drops large uploads ("connection was closed")
+              & curl.exe -sS --fail --retry 5 --retry-all-errors -X POST -H "Authorization: Bearer $env:GH_TOKEN" `
+                  -H 'Content-Type: application/octet-stream' --data-binary "@$($f.FullName)" $u -o NUL
+              if ($LASTEXITCODE) { throw "upload of $($f.Name) failed ($LASTEXITCODE)" }
+              "attached $($f.Name) ($($f.Length) bytes)"
+          }

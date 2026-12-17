@@ -1,0 +1,37 @@
+[Defines]
+  INF_VERSION    = 0x00010005
+  BASE_NAME      = Ps4WatchDxe
+  FILE_GUID      = 2f8b6d14-9c37-4e2a-b15d-7a0e3c9f4d81
+  MODULE_TYPE    = DXE_DRIVER
+  VERSION_STRING = 1.0
+  ENTRY_POINT    = Ps4WatchDxeEntry
+
+[Sources]
+  Ps4WatchDxe.c
+
+[Sources.X64]
+  X64/Watch.nasm
+
+[Packages]
+  MdePkg/MdePkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  DebugLib
+  IoLib
+  TimerLib
+  UefiBootServicesTableLib
+  UefiRuntimeServicesTableLib
+  MemoryAllocationLib
+  UefiDriverEntryPoint
+
+[Depex]
+  TRUE
+
+[Guids]
+  gEfiEventReadyToBootGuid
+
+[Protocols]
+  gEfiLoadedImageProtocolGuid
+  gEfiCpuArchProtocolGuid

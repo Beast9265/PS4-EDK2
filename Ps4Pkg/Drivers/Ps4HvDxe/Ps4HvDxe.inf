@@ -1,0 +1,64 @@
+[Defines]
+  INF_VERSION    = 0x00010005
+  BASE_NAME      = Ps4HvDxe
+  FILE_GUID      = 6b3c1e2a-5d4f-4a8b-9c7e-0f1a2b3c4d5e
+  MODULE_TYPE    = DXE_RUNTIME_DRIVER
+  VERSION_STRING = 1.0
+  ENTRY_POINT    = Ps4HvDxeEntry
+
+[Sources]
+  Ps4HvDxe.c
+  HvExit.c
+  HvDisk.c
+  HvDisk.h
+  HvNvme.c
+  HvStat.c
+  HvFan.c
+  HvFan.h
+  HvRtc.c
+  HvRtcEmu.h
+  HvTpm.c
+  HvTpm.h
+
+[Sources.X64]
+  X64/Hv.nasm
+  X64/HvAp.nasm
+
+[Packages]
+  MdePkg/MdePkg.dec
+  Ps4Pkg/Ps4Pkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  DebugLib
+  MemoryAllocationLib
+  UefiBootServicesTableLib
+  UefiRuntimeServicesTableLib
+  UefiDriverEntryPoint
+  IoLib
+  TimerLib
+  HobLib
+  Ps4XtsLib
+  Ps4ConfigLib
+  Ps4FanLib
+  Mn864729Lib
+  PeCoffLib
+  DxeServicesLib
+
+[Guids]
+  gEfiEventReadyToBootGuid
+  gEfiFileInfoGuid
+
+[Protocols]
+  gEfiLoadedImageProtocolGuid
+  gEfiSimpleFileSystemProtocolGuid
+  gEfiAcpiTableProtocolGuid
+  gEfiAcpiSdtProtocolGuid
+  gEfiBlockIoProtocolGuid
+
+[Depex]
+  TRUE
+
+[BuildOptions]
+  GCC:*_*_*_CC_FLAGS = -fno-jump-tables

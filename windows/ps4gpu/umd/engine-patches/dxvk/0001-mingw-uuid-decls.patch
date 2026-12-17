@@ -1,0 +1,22 @@
+MinGW builds of the DXVK DDI engine (NarYuki/dxvk 9a9a8872, ABI 1.5): declare the IBc250DxvkDevice* GUIDs
+(IBc250DxvkDevice9 included) for __uuidof; MIDL_INTERFACE carries them for MSVC and clang-cl only.
+
+diff --git a/src/ddi/bc250_dxvk_engine.h b/src/ddi/bc250_dxvk_engine.h
+index dd010a00..b5da2abc 100644
+--- a/src/ddi/bc250_dxvk_engine.h
++++ b/src/ddi/bc250_dxvk_engine.h
+@@ -450,3 +450,14 @@ struct BC250_DXVK_ENGINE_FUNCS {
+  * on an ABI major mismatch. */
+ typedef HRESULT (APIENTRY *PFN_BC250_DXVK_ENGINE_GET_FUNCS)(UINT32 abiVersion, BC250_DXVK_ENGINE_FUNCS *funcs);
+ #define BC250_DXVK_ENGINE_GET_FUNCS_NAME "Bc250DxvkEngineGetFuncs"
++
++/* MinGW: __uuidof of these interfaces needs their GUIDs declared the GCC way (MIDL_INTERFACE carries them for
++ * MSVC and clang-cl only). */
++#if defined(__MINGW32__) && defined(__cplusplus)
++__CRT_UUID_DECL(IBc250DxvkDevice,  0xcd06519b, 0xe51d, 0x4551, 0x9a, 0xff, 0x28, 0x5e, 0xc5, 0xc7, 0xb7, 0xb8)
++__CRT_UUID_DECL(IBc250DxvkDevice1, 0xdc4086a8, 0x6806, 0x4577, 0x89, 0xc7, 0xc7, 0x64, 0xc7, 0x5e, 0x06, 0x35)
++__CRT_UUID_DECL(IBc250DxvkDevice2, 0x264889a8, 0x61e8, 0x4fee, 0xba, 0x1f, 0x57, 0x50, 0x62, 0xa4, 0x52, 0x44)
++__CRT_UUID_DECL(IBc250DxvkDevice3, 0x24e7ec8c, 0xd553, 0x4501, 0xaa, 0x0f, 0x80, 0x1d, 0xcf, 0x61, 0x59, 0x40)
++__CRT_UUID_DECL(IBc250DxvkDevice4, 0x2a66afa1, 0x95be, 0x4a4d, 0x8f, 0x37, 0xef, 0x47, 0x54, 0xcf, 0x5e, 0x6d)
++__CRT_UUID_DECL(IBc250DxvkDevice9, 0x6f0e3a52, 0x8c1d, 0x4b7e, 0x9a, 0x51, 0x2d, 0x8c, 0x4f, 0x7b, 0x9e, 0x13)
++#endif

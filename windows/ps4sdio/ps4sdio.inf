@@ -1,0 +1,63 @@
+; ps4sdio.inf - PS4 southbridge (Aeolia/Belize) SD host 00:14.3, stage 1:
+; ps4sdio.sys polls the SDHCI and identifies the SDIO card (Wi-Fi/BT).
+; See README.md.  The host reports class 08 80 03, not 08 05 01, so the
+; inbox sdbus.inf never matches it (PS4 Linux rewrites the class).
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGUID   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %Prov%
+DriverVer   = 12/17/2026,1.0.0.0
+CatalogFile = ps4sdio.cat
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %Disk%
+
+[SourceDisksFiles]
+ps4sdio.sys = 1
+
+[Manufacturer]
+%Prov% = Ps4, NTamd64
+
+[Ps4.NTamd64]
+%Desc% = Ps4Sdio, PCI\VEN_104D&DEV_90CB
+%Desc% = Ps4Sdio, PCI\VEN_104D&DEV_90DB
+
+[Ps4Sdio.NT]
+CopyFiles = Ps4Sdio.Files
+
+[Ps4Sdio.Files]
+ps4sdio.sys
+
+[Ps4Sdio.NT.HW]
+AddReg = Ps4Sdio.Msi, Ps4Sdio.Security
+
+[Ps4Sdio.Msi]
+; the SD host's MSI reaches the CPU through the southbridge glue, mirrored by Ps4HvDxe
+HKR, "Interrupt Management\MessageSignaledInterruptProperties", MSISupported, 0x00010001, 1
+HKR, "Interrupt Management\MessageSignaledInterruptProperties", MessageNumberLimit, 0x00010001, 1
+
+[Ps4Sdio.Security]
+; the device stack (PCI PDO + ps4sdio FDO): SYSTEM and Administrators only, and the
+; ACL applies to every open, also of a name in the device's namespace
+; (FILE_DEVICE_SECURE_OPEN = 0x100)
+HKR, , Security,              , "D:P(A;;GA;;;SY)(A;;GA;;;BA)"
+HKR, , DeviceCharacteristics, 0x00010001, 0x100
+
+[Ps4Sdio.NT.Services]
+AddService = ps4sdio, 0x00000002, Ps4Sdio.Svc
+
+[Ps4Sdio.Svc]
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\ps4sdio.sys
+
+[Strings]
+Prov = "ps4-uefi"
+Disk = "ps4sdio"
+Desc = "PS4 SD host controller (SDIO: Wi-Fi/Bluetooth)"

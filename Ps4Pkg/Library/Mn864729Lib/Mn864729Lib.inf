@@ -1,0 +1,25 @@
+## @file
+#  MN864729 DP->HDMI bridge command queue over PS4 ICC.
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION    = 0x00010005
+  BASE_NAME      = Mn864729Lib
+  FILE_GUID      = 7a1e3c95-2d68-4b0f-8e14-5c9b0d2f6a83
+  MODULE_TYPE    = BASE
+  VERSION_STRING = 0.1
+  LIBRARY_CLASS  = Mn864729Lib
+
+[Sources]
+  Mn864729Lib.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  Ps4Pkg/Ps4Pkg.dec
+
+[LibraryClasses]
+  BaseMemoryLib
+  DebugLib
+  Ps4IccLib

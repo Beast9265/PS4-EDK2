@@ -1,0 +1,31 @@
+Hosted RADV for 32-bit processes: the bc250_host_import layout of MSVC x86 (40 bytes), as the host side
+(amdgpu-wddm 2791b59 driver/umd/dxvk/host-bootstrap.h) defines it. 757ef976 allowed x64 only.
+
+diff --git a/src/util/bc250_host_bootstrap.h b/src/util/bc250_host_bootstrap.h
+index 975a748..8d7180d 100644
+--- a/src/util/bc250_host_bootstrap.h
++++ b/src/util/bc250_host_bootstrap.h
+@@ -59,14 +59,19 @@ struct bc250_host_import {
+    uint32_t flags;
+    uint64_t va, size;
+ };
++/* As the host's driver/umd/dxvk/host-bootstrap.h (amdgpu-wddm 2791b59): MSVC x86 (the WoW64 UMDs) has 4-byte
++ * pointers, flags at 16, va at 24, 40 bytes in all. */
+ #if defined(_M_X64) || defined(__x86_64__)
+-#ifdef __cplusplus
+-static_assert(sizeof(bc250_host_import) == 48, "bc250_host_import layout");
++#define BC250_HOST_IMPORT_LAYOUT_BYTES 48
++#elif defined(_M_IX86)
++#define BC250_HOST_IMPORT_LAYOUT_BYTES 40
+ #else
+-_Static_assert(sizeof(struct bc250_host_import) == 48, "bc250_host_import layout");
++#error "bc250_host_import is defined for x64 and MSVC x86 only"
+ #endif
++#ifdef __cplusplus
++static_assert(sizeof(bc250_host_import) == BC250_HOST_IMPORT_LAYOUT_BYTES, "bc250_host_import layout");
+ #else
+-#error "bc250_host_import is defined for x64 only"
++_Static_assert(sizeof(struct bc250_host_import) == BC250_HOST_IMPORT_LAYOUT_BYTES, "bc250_host_import layout");
+ #endif
+ /* The host answers Lock2 and Unlock2 for this allocation: vkMapMemory may map it. Without the bit a
+  * borrowed allocation is never mapped by the ICD. */

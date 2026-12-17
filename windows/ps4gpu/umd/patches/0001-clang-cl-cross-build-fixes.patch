@@ -1,0 +1,121 @@
+diff --git a/src/amd/addrlib/src/core/addrswizzlersimd.h b/src/amd/addrlib/src/core/addrswizzlersimd.h
+index fd53e40..ac3f4a4 100644
+--- a/src/amd/addrlib/src/core/addrswizzlersimd.h
++++ b/src/amd/addrlib/src/core/addrswizzlersimd.h
+@@ -22,8 +22,8 @@
+ // Disabled
+ #define ADDR_HAS_AVX2 0
+ #define AVX2_FUNC
+-#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+-// x86 visual studio builds
++#elif defined(_MSC_VER) && !defined(__clang__) && (defined(_M_X64) || defined(_M_IX86))
++// x86 visual studio builds (clang-cl takes the GCC/Clang branch: it needs the target attribute)
+ #define ADDR_HAS_AVX2 1
+ #define AVX2_FUNC
+ #elif defined(__x86_64__) || defined(__i386__)
+diff --git a/src/amd/vulkan/radv_buffer.h b/src/amd/vulkan/radv_buffer.h
+index f0370f7..fb5b3a5 100644
+--- a/src/amd/vulkan/radv_buffer.h
++++ b/src/amd/vulkan/radv_buffer.h
+@@ -17,6 +17,7 @@
+ 
+ struct radv_device;
+ struct radv_device_memory;
++struct radv_image;
+ struct radv_queue;
+ 
+ struct radv_buffer {
+diff --git a/src/amd/vulkan/radv_cmd_buffer.c b/src/amd/vulkan/radv_cmd_buffer.c
+index 0fa2e83..ebcd41b 100644
+--- a/src/amd/vulkan/radv_cmd_buffer.c
++++ b/src/amd/vulkan/radv_cmd_buffer.c
+@@ -7181,7 +7181,8 @@ radv_flush_dynamic_descriptors(struct radv_cmd_buffer *cmd_buffer, VkShaderStage
+       radv_flush_dynamic_descriptors_offsets(cmd_buffer, stages, bind_point);
+ }
+ 
+-ALWAYS_INLINE void
++/* Not ALWAYS_INLINE: radv_dgc.c calls it, and with clang a C99 'inline' definition emits no external symbol. */
++void
+ radv_get_vbo_info(const struct radv_cmd_buffer *cmd_buffer, uint32_t idx, struct radv_vbo_info *vbo_info)
+ {
+    const struct radv_vertex_buffer_state *vertex_buffer = &cmd_buffer->state.vertex_buffer;
+diff --git a/src/amd/vulkan/radv_device.c b/src/amd/vulkan/radv_device.c
+index edb241e..059004c 100644
+--- a/src/amd/vulkan/radv_device.c
++++ b/src/amd/vulkan/radv_device.c
+@@ -34,6 +34,8 @@
+ #include "vk_util.h"
+ #ifndef _WIN32
+ #include "winsys/amdgpu/radv_amdgpu_winsys_public.h"
++#else
++#include "winsys/wddm2/radv_wddm2_winsys_public.h"
+ #endif
+ #include "util/mesa-blake3.h"
+ #include "util/u_atomic.h"
+@@ -1347,7 +1349,10 @@ radv_create_winsys(struct radv_device *device)
+ #ifdef _WIN32
+    const struct radv_physical_device *pdev = radv_device_physical(device);
+    const struct radv_instance *instance = radv_physical_device_instance(pdev);
+-   return radv_wddm2_winsys_create(&pdev->wddm2_adapter, instance->debug_flags, &device->ws);
++   /* Same host binding as the physical device's winsys (radv_physical_device.c). Without the
++    * prototype, MSVC accepted the three-argument call and passed &device->ws as the host. */
++   return radv_wddm2_winsys_create(&pdev->wddm2_adapter, instance->debug_flags,
++                                   instance->bc250_host.dispatch ? &instance->bc250_host : NULL, &device->ws);
+ #else
+    const struct radv_physical_device *pdev = radv_device_physical(device);
+    const struct radv_instance *instance = radv_physical_device_instance(pdev);
+diff --git a/src/amd/vulkan/radv_radeon_winsys.h b/src/amd/vulkan/radv_radeon_winsys.h
+index 653a918..8c0c841 100644
+--- a/src/amd/vulkan/radv_radeon_winsys.h
++++ b/src/amd/vulkan/radv_radeon_winsys.h
+@@ -30,6 +30,7 @@ struct vk_sync_type;
+ struct vk_sync_wait;
+ struct vk_sync_signal;
+ struct wsi_device;
++struct radv_image;
+ 
+ enum radeon_bo_domain { /* bitfield */
+                         RADEON_DOMAIN_GTT = 2,
+diff --git a/src/vulkan/wsi/wsi_common.h b/src/vulkan/wsi/wsi_common.h
+index a23ca86..7dc6417 100644
+--- a/src/vulkan/wsi/wsi_common.h
++++ b/src/vulkan/wsi/wsi_common.h
+@@ -54,6 +54,8 @@ struct driOptionCache;
+ 
+ #define VK_ICD_WSI_PLATFORM_MAX (VK_ICD_WSI_PLATFORM_METAL + 1)
+ 
++struct wsi_swapchain;
++
+ struct wsi_device {
+    /* Allocator for the instance */
+    VkAllocationCallbacks instance_alloc;
+diff --git a/src/vulkan/wsi/wsi_common_win32.cpp b/src/vulkan/wsi/wsi_common_win32.cpp
+index 6c0dc31..fe3c778 100644
+--- a/src/vulkan/wsi/wsi_common_win32.cpp
++++ b/src/vulkan/wsi/wsi_common_win32.cpp
+@@ -501,14 +501,14 @@ wsi_dxgi_create_d3d12_resource(struct wsi_win32_swapchain *chain,
+    ID3D12Device *d3d12_device;
+    HRESULT hr;
+ 
+-   D3D12_HEAP_PROPERTIES heap_props = { 0 };
++   D3D12_HEAP_PROPERTIES heap_props = {};
+    heap_props.Type = D3D12_HEAP_TYPE_DEFAULT;
+    heap_props.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
+    heap_props.MemoryPoolPreference = D3D12_MEMORY_POOL_UNKNOWN;
+    heap_props.CreationNodeMask = 1;
+    heap_props.VisibleNodeMask = 1;
+ 
+-   D3D12_RESOURCE_DESC desc = { 0 };
++   D3D12_RESOURCE_DESC desc = {};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    desc.Alignment = 0;
+    desc.Width = chain->extent.width;
+@@ -572,7 +572,7 @@ wsi_dxgi_create_blit_context(struct wsi_win32_swapchain *chain,
+    }
+ 
+    ID3D12GraphicsCommandList *cmd_list = win32_image->dxgi.cmd_list;
+-   D3D12_RESOURCE_BARRIER barrier = { 0 };
++   D3D12_RESOURCE_BARRIER barrier = {};
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+ 

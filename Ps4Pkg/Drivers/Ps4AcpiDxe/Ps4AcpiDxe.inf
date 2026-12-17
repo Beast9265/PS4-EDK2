@@ -1,0 +1,49 @@
+## @file
+#  Replace inherited Orbis ACPI tables with the PS4 platform tables.
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+[Defines]
+  INF_VERSION    = 0x00010005
+  BASE_NAME      = Ps4AcpiDxe
+  FILE_GUID      = 9a4e2c71-6b3d-4f58-a1e0-5c7d8b2f3e64
+  MODULE_TYPE    = DXE_DRIVER
+  VERSION_STRING = 1.0
+  ENTRY_POINT    = Ps4AcpiDxeEntry
+
+[Sources]
+  Ps4AcpiDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  Ps4Pkg/Ps4Pkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  DebugLib
+  DxeServicesLib
+  HobLib
+  IoLib
+  TimerLib
+  MemoryAllocationLib
+  Ps4IccLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+  UefiRuntimeServicesTableLib
+  DevicePathLib
+  UefiBootManagerLib
+  PrintLib
+
+[Guids]
+  gEfiGlobalVariableGuid
+  gEfiEventReadyToBootGuid
+
+[Protocols]
+  gEfiAcpiTableProtocolGuid   ## CONSUMES
+  gEfiAcpiSdtProtocolGuid     ## CONSUMES
+  gEfiMpServiceProtocolGuid   ## SOMETIMES_CONSUMES
+  gEfiSimpleFileSystemProtocolGuid ## SOMETIMES_CONSUMES
+
+[Depex]
+  gEfiAcpiTableProtocolGuid AND gEfiAcpiSdtProtocolGuid

@@ -1,0 +1,36 @@
+; ps4hda: extension INF for the HD Audio controller of the PlayStation 4 GPU (HDMI audio, PCI 1002:9921).
+;
+; The controller runs on the inbox hdaudbus driver. That driver's INF on Windows 10 (19041 to 19045) writes
+; MSISupported 0, and the device then asks for its line interrupt, which this machine cannot route: the
+; controller stays at problem 12 (STATUS_CONFLICTING_ADDRESSES) and there is no HDMI audio device. With the
+; device's MSI it starts (measured on LTSC 2021, 19044.1288, 2026-12-05). An extension INF is applied after the
+; base INF, so this value wins; it adds no file and replaces no driver.
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Extension
+ClassGuid   = {e2f84ce7-8efa-411c-aa69-97454ca4cb57}
+ExtensionId = {6b0c2a51-3f4e-4d0a-9d0e-5a7c5f2d9e41}
+Provider    = %Provider%
+CatalogFile = ps4gpu.cat
+DriverVer   = 12/17/2026,1.0.0.0
+PnpLockdown = 1
+
+[Manufacturer]
+%Provider% = Models, NTamd64.10.0...19041
+
+[Models.NTamd64.10.0...19041]
+%DeviceName% = Hda_Install, PCI\VEN_1002&DEV_9921
+
+[Hda_Install]
+
+[Hda_Install.HW]
+AddReg = Hda_Msi
+
+[Hda_Msi]
+HKR, "Interrupt Management", , 0x00000010
+HKR, "Interrupt Management\MessageSignaledInterruptProperties", , 0x00000010
+HKR, "Interrupt Management\MessageSignaledInterruptProperties", MSISupported, 0x00010001, 1
+
+[Strings]
+Provider   = "ps4-uefi"
+DeviceName = "PS4 HDMI audio controller (MSI)"

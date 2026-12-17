@@ -1,0 +1,60 @@
+## @file
+#  Ps4SetupApp - graphical UEFI Setup for the PS4 (boot manager menu).
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION    = 0x00010005
+  BASE_NAME      = Ps4SetupApp
+  FILE_GUID      = 363b5d95-6906-4d65-b7db-c21e3d2d6e57
+  MODULE_TYPE    = UEFI_APPLICATION
+  VERSION_STRING = 1.0
+  ENTRY_POINT    = Ps4SetupMain
+
+[Sources]
+  Ps4Setup.h
+  Ps4SetupApp.c
+  Gfx.c
+  HwInfo.c
+  Strings.c
+  FontData.h
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  Ps4Pkg/Ps4Pkg.dec
+
+[LibraryClasses]
+  PcdLib
+  BaseLib
+  BaseMemoryLib
+  DebugLib
+  DevicePathLib
+  MemoryAllocationLib
+  PrintLib
+  UefiApplicationEntryPoint
+  UefiBootManagerLib
+  UefiBootServicesTableLib
+  UefiLib
+  UefiRuntimeServicesTableLib
+  Ps4ConfigLib
+  Ps4FanLib
+  IoLib
+
+[Guids]
+  gEfiGlobalVariableGuid
+
+[Protocols]
+  gEfiGraphicsOutputProtocolGuid
+  gEfiHiiFontProtocolGuid
+  gEfiPciIoProtocolGuid
+  gEfiBlockIoProtocolGuid
+  gEfiDiskInfoProtocolGuid
+  gEfiUsbIoProtocolGuid
+  gEfiMpServiceProtocolGuid
+  gEfiFirmwareVolume2ProtocolGuid
+  gEfiSimplePointerProtocolGuid
+
+[FixedPcd]
+  gEfiMdeModulePkgTokenSpaceGuid.PcdFirmwareVersionString

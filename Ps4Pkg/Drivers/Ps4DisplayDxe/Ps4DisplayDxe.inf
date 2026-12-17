@@ -1,0 +1,59 @@
+## @file
+#  PS4 display driver: ICC + MN864729 bridge + DCE8 surface + GOP.
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION    = 0x00010005
+  BASE_NAME      = Ps4DisplayDxe
+  FILE_GUID      = c4e1b2a7-6f39-4d81-a5c0-2b7e9d3f8a16
+  MODULE_TYPE    = UEFI_DRIVER
+  VERSION_STRING = 0.2
+  ENTRY_POINT    = Ps4DisplayDxeEntry
+
+[Sources]
+  Ps4DisplayDxe.c
+  Ps4Display.h
+  Bridge.c
+  Mn864729.c
+  Dce8.c
+  Atom.c
+  Vfct.c
+  AtomDisplay.c
+  Gop.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  MdeModulePkg/MdeModulePkg.dec
+  Ps4Pkg/Ps4Pkg.dec
+
+[LibraryClasses]
+  TimerLib
+  AtomBiosLib
+  BaseLib
+  BaseMemoryLib
+  CacheMaintenanceLib
+  DebugLib
+  DevicePathLib
+  DxeServicesTableLib
+  FrameBufferBltLib
+  IoLib
+  MemoryAllocationLib
+  Mn864729Lib
+  Ps4IccLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+  UefiLib
+
+[Guids]
+  gEfiEventBeforeExitBootServicesGuid
+  gEfiEventReadyToBootGuid
+
+[Protocols]
+  gEfiPciIoProtocolGuid
+  gEfiAcpiTableProtocolGuid
+  gEfiDevicePathProtocolGuid
+  gEfiGraphicsOutputProtocolGuid
+  gEfiSimpleFileSystemProtocolGuid
+  gEfiLoadedImageProtocolGuid

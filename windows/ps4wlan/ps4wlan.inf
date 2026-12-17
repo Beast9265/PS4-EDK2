@@ -1,0 +1,69 @@
+; ps4wlan.inf - PS4 Wi-Fi (Marvell 88W8897 over SDIO), WiFiCx client on
+; ps4sdio.sys' PS4SDIO\WLAN child.  Layout after Microsoft's WiFiCx sample INF.
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Net
+ClassGuid   = {4d36e972-e325-11ce-bfc1-08002be10318}
+Provider    = %Prov%
+CatalogFile = ps4wlan.cat
+DriverVer   = 12/17/2026,1.0.0.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %Disk%
+
+[SourceDisksFiles]
+ps4wlan.sys = 1
+
+[Manufacturer]
+%Prov% = Ps4, NTamd64.10.0...16299
+
+[Ps4.NTamd64.10.0...16299]
+%Desc% = Ps4Wlan.ndi, PS4SDIO\WLAN
+
+[Ps4Wlan.ndi.NT]
+CopyFiles = Ps4Wlan.Files
+Characteristics = 0x84            ; NCF_HAS_UI, NCF_PHYSICAL
+BusType         = 0               ; internal
+AddReg          = Ps4Wlan.Reg
+*IfType         = 71              ; IF_TYPE_IEEE80211
+*MediaType      = 16              ; NdisMediumNative802_11
+*PhysicalMediaType = 9            ; NdisPhysicalMediumNative802_11
+
+[Ps4Wlan.Files]
+ps4wlan.sys
+
+[Ps4Wlan.ndi.NT.Services]
+AddService = ps4wlan, 0x00000002, Ps4Wlan.Svc
+
+[Ps4Wlan.Svc]
+DisplayName   = %Desc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\ps4wlan.sys
+
+[Ps4Wlan.ndi.NT.Wdf]
+KmdfService = ps4wlan, Ps4Wlan.Wdf
+
+[Ps4Wlan.Wdf]
+KmdfLibraryVersion = 1.33
+
+[Ps4Wlan.Reg]
+HKR, Ndi,             Service,    0, "ps4wlan"
+HKR, Ndi\Interfaces,  UpperRange, 0, "ndis5"
+HKR, Ndi\Interfaces,  LowerRange, 0, "wlan,ethernet"
+HKR, NetworkInterface, *IfConnectorPresent, 0x00010001, 1
+HKR, NetworkInterface, *ConnectionType,     0x00010001, 1
+HKR, NetworkInterface, *DirectionType,      0x00010001, 0
+HKR, NetworkInterface, *AccessType,         0x00010001, 2
+HKR, NetworkInterface, *HardwareLoopback,   0x00010001, 0
+HKR, , NumberOfNetworkInterfaces, 0x00010001, 1
+
+[Strings]
+Prov = "ps4-uefi"
+Disk = "ps4wlan"
+Desc = "PS4 Wi-Fi (Marvell 88W8897)"

@@ -1,0 +1,22 @@
+## @file
+#  MemoryAllocationLib on a private heap (Ps4TpmCore).
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION    = 0x00010005
+  BASE_NAME      = Ps4TpmHeapLib
+  FILE_GUID      = 439eb9d0-c305-4beb-aedc-722ea59c10b1
+  MODULE_TYPE    = BASE
+  VERSION_STRING = 1.0
+  LIBRARY_CLASS  = MemoryAllocationLib
+
+[Sources]
+  Ps4TpmHeapLib.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+
+[LibraryClasses]
+  BaseMemoryLib

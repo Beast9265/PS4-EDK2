@@ -1,0 +1,28 @@
+## @file
+#  PS4 ICC mailbox (Belize southbridge), polling implementation.
+#
+#  SPDX-License-Identifier: BSD-2-Clause-Patent
+##
+
+[Defines]
+  INF_VERSION    = 0x00010005
+  BASE_NAME      = Ps4IccLib
+  FILE_GUID      = 3f2c8a6e-71b4-4d2a-9c5e-0b8d6f1a2e47
+  MODULE_TYPE    = BASE
+  VERSION_STRING = 0.1
+  LIBRARY_CLASS  = Ps4IccLib
+
+[Sources]
+  Ps4IccLib.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  Ps4Pkg/Ps4Pkg.dec
+
+[LibraryClasses]
+  BaseLib
+  BaseMemoryLib
+  DebugLib
+  IoLib
+  PciCf8Lib
+  TimerLib

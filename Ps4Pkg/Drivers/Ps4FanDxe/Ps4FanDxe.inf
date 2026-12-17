@@ -1,0 +1,32 @@
+[Defines]
+  INF_VERSION    = 0x00010005
+  BASE_NAME      = Ps4FanDxe
+  FILE_GUID      = 2d8f4a61-7c3b-4e09-a1d5-5b6e9f2c8a47
+  MODULE_TYPE    = DXE_DRIVER
+  VERSION_STRING = 1.0
+  ENTRY_POINT    = Ps4FanDxeEntry
+
+[Sources]
+  Ps4FanDxe.c
+
+[Packages]
+  MdePkg/MdePkg.dec
+  Ps4Pkg/Ps4Pkg.dec
+
+[LibraryClasses]
+  DebugLib
+  UefiBootServicesTableLib
+  UefiDriverEntryPoint
+  UefiLib
+  Ps4ConfigLib
+  Ps4FanLib
+  BaseLib
+  IoLib
+  PciLib
+
+[Protocols]
+  gEfiMpServiceProtocolGuid
+  gEfiCpuArchProtocolGuid
+
+[Depex]
+  TRUE

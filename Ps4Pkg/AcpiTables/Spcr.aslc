@@ -1,0 +1,38 @@
+/** @file
+  SPCR: Belize UART0 (MMIO 0xD0340000, 32-bit registers) for Windows
+  EMS / headless output.  TX-only on this board (no RX pad), which is
+  enough for EMS boot status and bugcheck output.  The UART clock is
+  58.5 MHz, so the OS must keep the firmware's divisor (baud "as is").
+
+  SPDX-License-Identifier: BSD-2-Clause-Patent
+**/
+#include "Platform.h"
+#include <IndustryStandard/SerialPortConsoleRedirectionTable.h>
+
+EFI_ACPI_SERIAL_PORT_CONSOLE_REDIRECTION_TABLE  Spcr = {
+  PS4_ACPI_HEADER (
+    EFI_ACPI_5_0_SERIAL_PORT_CONSOLE_REDIRECTION_TABLE_SIGNATURE,
+    EFI_ACPI_SERIAL_PORT_CONSOLE_REDIRECTION_TABLE,
+    EFI_ACPI_SERIAL_PORT_CONSOLE_REDIRECTION_TABLE_REVISION,
+    SIGNATURE_64 ('P','S','4','S','P','C','R',' ')
+    ),
+  EFI_ACPI_SERIAL_PORT_CONSOLE_REDIRECTION_TABLE_INTERFACE_TYPE_16550_WITH_GAS,
+  { 0, 0, 0 },
+  { EFI_ACPI_5_0_SYSTEM_MEMORY, 32, 0, EFI_ACPI_5_0_DWORD, 0xD0340000ULL },
+  0,                                                      // no interrupt
+  0,
+  0,
+  EFI_ACPI_SERIAL_PORT_CONSOLE_REDIRECTION_TABLE_BAUD_RATE_AS_IS,
+  0,                                                      // no parity
+  1,                                                      // 1 stop bit
+  0,                                                      // no flow control
+  EFI_ACPI_SERIAL_PORT_CONSOLE_REDIRECTION_TABLE_TERMINAL_TYPE_VT_UTF8,
+  0,
+  0xFFFF, 0xFFFF,                                         // not a PCI device
+  0, 0, 0,
+  0,
+  0,
+  0
+};
+
+VOID *ReferenceAcpiTable = &Spcr;

@@ -1,0 +1,180 @@
+; ps4gpu: display driver for the PlayStation 4 GPU ("Liverpool", PCI 1002:9923), stages 0 and 1.
+; Test-signed.  Matches exactly one device.
+;
+; THIS FILE IS A TEMPLATE.  build.sh writes the installable out/package/ps4gpu.inf from it:
+; the line "@STATE_DEFAULTS@" below is replaced by the [AmdgpuStateDefaults] section that the
+; upstream tree generates (driver/state/defaults.generated.inf).  The driver refuses to load
+; unless Parameters\DefaultsV2 holds exactly the values its compiled state catalog expects,
+; so that section is taken from the same checkout the driver is built from and never edited
+; here.  Those are the BC-250's defaults (EnableMmio 1, EnableFullWddm 2, ...); on this
+; driver image they are not believed: every Enable* setting reads 0 and the display-only
+; table is used whatever the registry holds (upstream driver/kmd/liverpool.c).
+;
+; Nothing else may be written under Parameters: at its first start the driver accepts a
+; Parameters key that has no values and DefaultsV2 as its only subkey.
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = Display
+ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
+Provider    = %Provider%
+CatalogFile = ps4gpu.cat
+DriverVer   = 12/17/2026,1.0.0.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%
+
+[SourceDisksFiles]
+ps4gpu.sys = 1
+ps4gpuumd.dll = 1
+bc250d3d_router.dll = 1
+bc250d3d.dll = 1
+bc250d3d_radeonsi.dll = 1
+amdgpu_wddm_d3d11.dll = 1
+amdgpu_wddm_dxvk.dll = 1
+amdgpu_wddm_radv_d3d11.dll = 1
+amdgpu_wddm_d3d11.config = 1
+amdgpu_wddm_d3d12.dll = 1
+amdgpu_wddm_vkd3d.dll = 1
+amdgpu_wddm_radv_d3d12.dll = 1
+amdgpu_wddm_d3d1132.dll = 1
+amdgpu_wddm_dxvk32.dll = 1
+amdgpu_wddm_radv_d3d1132.dll = 1
+amdgpu_wddm_d3d1132.config = 1
+vulkan_radeon.dll = 1
+radeon_icd.x86_64.json = 1
+bc250d3d_router32.dll = 1
+bc250d3d_radeonsi32.dll = 1
+vulkan_radeon32.dll = 1
+radeon_icd32.json = 1
+ps4gpu_gl.dll = 1
+ps4gpu_gl32.dll = 1
+
+[Manufacturer]
+%Provider% = Models,NTamd64.10.0...19041
+
+[Models.NTamd64.10.0...19041]
+%DeviceName% = Ps4Gpu_Install, PCI\VEN_1002&DEV_9923&SUBSYS_99231002
+%DeviceName% = Ps4Gpu_Install, PCI\VEN_1002&DEV_9923
+
+[Ps4Gpu_Install]
+FeatureScore = F8
+CopyFiles    = Ps4Gpu_Files
+AddReg       = Ps4Gpu_Stage, Ps4Gpu_Router
+
+; Stage 1 (GPU engine bring-up) is off after every install.  set-stage.cmd turns it on, one
+; level at a time; this is the key it writes (the driver's software key).
+[Ps4Gpu_Stage]
+HKR,, Ps4GpuStage, 0x00010001, 0
+; The D3D user-mode drivers of the full table (level 8; the display-only table never reads this). D3D9, D3D10 and
+; D3D11, a REG_MULTI_SZ of full paths into the driver store, as upstream registers them. D3D9 is the D3D11.1 shell's
+; D3D9 DDI on DXVK's D3D9 engine (OpenAdapter, docs/d3d9-ddi.md). D3D10/11 is upstream's router (umd/build-router.sh). Zink is not shipped (removed 2026-12-02: it
+; hung GFX7 under DWM). DWM gets no UMD of this adapter (DwmForceCpu 2), every other process the CPU UMD
+; bc250d3d.dll (softpipe). The router loads them from its own directory.
+; D3D12 (fourth entry): upstream's native D3D12 UMD (OpenAdapter12) on an inline vkd3d-proton engine and hosted RADV
+; (umd/d3d12/build.sh; amdgpu_wddm_vkd3d.dll, amdgpu_wddm_radv_d3d12.dll next to it). 64-bit only so far.
+HKR,, UserModeDriverName, 0x00010000, %13%\amdgpu_wddm_d3d11.dll, %13%\bc250d3d_router.dll, %13%\bc250d3d_router.dll, %13%\amdgpu_wddm_d3d12.dll
+; Vulkan: RADV (umd/), found by the Khronos loader through the adapter's VulkanDriverName, the ICD manifest in the
+; driver store next to the DLL (upstream registers it the same way). REG_MULTI_SZ.
+HKR,, VulkanDriverName, 0x00010000, %13%\radeon_icd.x86_64.json
+; 32-bit processes (WOW64): the 32-bit router and, next to it, the 32-bit radeonsi UMD and RADV (ARCH=x86 of the
+; umd/ build scripts). One flat driver store directory, so their names carry a 32. D3D9: the 32-bit shell's D3D9 DDI.
+HKR,, UserModeDriverNameWow, 0x00010000, %13%\amdgpu_wddm_d3d1132.dll, %13%\bc250d3d_router32.dll, %13%\bc250d3d_router32.dll
+HKR,, VulkanDriverNameWow, 0x00010000, %13%\radeon_icd32.json
+; OpenGL: Mesa's WGL frontend on radeonsi (umd/build-gl.sh), the installable client driver opengl32.dll loads for
+; this adapter. It presents through the D3D driver next to it (the window bridge). Version and flags as upstream.
+HKR,, OpenGLDriverName, 0x00010000, %13%\ps4gpu_gl.dll
+HKR,, OpenGLVersion, 0x00010001, 1
+HKR,, OpenGLFlags, 0x00010001, 1
+HKR,, OpenGLDriverNameWow, 0x00010000, %13%\ps4gpu_gl32.dll
+HKR,, OpenGLVersionWow, 0x00010001, 1
+HKR,, OpenGLFlagsWow, 0x00010001, 1
+; The driver's release, where AMD's own driver writes it (REG_SZ under the adapter's key): applications read it to
+; tell a driver's age. Cinema 4D / Cinebench take an AMD adapter without it for a broken driver and switch their
+; enhanced viewport off (Cinebench R15 then fails its OpenGL reference image test). Mesa's version, the build date.
+HKR,, ReleaseVersion, 0x00000000, "26.3.0-261205a-ps4gpu"
+
+; The router's settings (upstream router.cpp, HKLM\SOFTWARE\amdgpu-wddm). RequireKmdSwitches 0: the KMD's GPU
+; DWM interop switches (GPU present blit, CDD interop) stay closed on Liverpool, and the router would otherwise
+; send DWM to the CPU UMD. DwmForceCpu 0: DWM on the router's hosted UMD, radeonsi on the WDDM winsys
+; (bc250d3d_radeonsi.dll); 1 = the CPU UMD; 2 = no UMD of this adapter for DWM.
+; Applications: AppRouter Mode gpu-default. Every application gets the application GPU UMD, amdgpu_wddm_d3d11.dll
+; (the D3D11.1 shell: DXVK engine + hosted RADV, FL11_0; 32-bit: amdgpu_wddm_d3d1132.dll), except a Deny entry.
+; No HostedClients. No RouteLogDirectory: the router writes no route logs in a release package (every D3D process,
+; SYSTEM ones included, would write into a directory any user could plant links in).
+[Ps4Gpu_Router]
+HKLM, SOFTWARE\amdgpu-wddm\DesktopRouter, RequireKmdSwitches, 0x00010001, 0
+HKLM, SOFTWARE\amdgpu-wddm\DesktopRouter, DwmForceCpu, 0x00010001, 0
+HKLM, SOFTWARE\amdgpu-wddm\DesktopRouter, DirectFlipFront, 0x00010001, 0
+HKLM, SOFTWARE\amdgpu-wddm\AppRouter, Mode, 0x00000000, gpu-default
+HKLM, SOFTWARE\amdgpu-wddm\AppRouter, Allow, 0x00010000, rsid3d11.exe, rsid3d11draw.exe, rsiclear.exe
+
+; The eight GPU microcode images are extracted from Orbis at boot by ps4-uefi.bin and
+; handed to ps4gpu.sys via the 'PS4F' ACPI table (or read from the driver's directory
+; if placed there).  They are not redistributed in this package.
+[Ps4Gpu_Files]
+ps4gpu.sys
+ps4gpuumd.dll
+bc250d3d_router.dll
+bc250d3d.dll
+bc250d3d_radeonsi.dll
+amdgpu_wddm_d3d11.dll
+amdgpu_wddm_dxvk.dll
+amdgpu_wddm_radv_d3d11.dll
+amdgpu_wddm_d3d11.config
+amdgpu_wddm_d3d12.dll
+amdgpu_wddm_vkd3d.dll
+amdgpu_wddm_radv_d3d12.dll
+amdgpu_wddm_d3d1132.dll
+amdgpu_wddm_dxvk32.dll
+amdgpu_wddm_radv_d3d1132.dll
+amdgpu_wddm_d3d1132.config
+vulkan_radeon.dll
+radeon_icd.x86_64.json
+bc250d3d_router32.dll
+bc250d3d_radeonsi32.dll
+vulkan_radeon32.dll
+radeon_icd32.json
+ps4gpu_gl.dll
+ps4gpu_gl32.dll
+
+; A message-signalled interrupt when the platform grants one.  Stage 0 enables no interrupt
+; source and acknowledges none (that would be a register write).  A message cannot be held
+; asserted the way a level-triggered line can, so a GPU whose interrupt controller the
+; previous owner left enabled cannot storm; on a line interrupt the driver refuses to start
+; in that case and says so in its log.
+[Ps4Gpu_Install.HW]
+AddReg = Ps4Gpu_Msi
+
+[Ps4Gpu_Msi]
+HKR, "Interrupt Management", , 0x00000010
+HKR, "Interrupt Management\MessageSignaledInterruptProperties", , 0x00000010
+HKR, "Interrupt Management\MessageSignaledInterruptProperties", MSISupported, 0x00010001, 1
+HKR, "Interrupt Management\MessageSignaledInterruptProperties", MessageNumberLimit, 0x00010001, 1
+
+[Ps4Gpu_Install.Services]
+AddService = ps4gpu, 0x00000002, Ps4Gpu_Service
+
+[Ps4Gpu_Service]
+DisplayName    = %ServiceName%
+ServiceType    = 1                  ; SERVICE_KERNEL_DRIVER
+StartType      = 3                  ; SERVICE_DEMAND_START
+ErrorControl   = 0                  ; SERVICE_ERROR_IGNORE: a failed start must never stop the boot
+LoadOrderGroup = Video
+ServiceBinary  = %13%\ps4gpu.sys
+AddReg         = AmdgpuStateDefaults
+
+@STATE_DEFAULTS@
+
+[Strings]
+; Part of the driver's persistent state identity: changing it (or the upstream base) needs
+; the old state removed first, which install.ps1 and uninstall.ps1 do.
+PackageProductVersion = "0.1.0.0"
+Provider    = "ps4-uefi"
+DiskName    = "ps4gpu installation media"
+DeviceName  = "AMD Radeon (PS4 Liverpool)"
+ServiceName = "PS4 GPU kernel-mode driver"
