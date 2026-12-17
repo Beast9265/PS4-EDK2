@@ -45,8 +45,9 @@ clang-cl /nologo /c /O2 /GS- /kernel -fno-builtin crt.c /Foout/crt.obj
 lld-link /nologo /driver /subsystem:native,10.0 /entry:DriverEntry /machine:x64 \
   /nodefaultlib /release /merge:.rdata=.text /tsaware:no /section:.text,ERP /section:.data,RWP /section:.pdata,RP /debug /pdb:out/ps4sdio.pdb \
   out/ps4sdio.obj out/crt.obj "$LIB/ntoskrnl.lib" "$LIB/hal.lib" "$LIB/wdmsec.lib" "$LIB/ksecdd.lib" "$LIB/BufferOverflowFastFailK.lib" \
-  /section:_guard_c,R /section:_guard_d,R /out:out/ps4sdio.sys
+  /section:_guard_c,R /section:_guard_d,R /map:out/ps4sdio.map /out:out/ps4sdio.sys
 ls -l out/ps4sdio.sys
+grep -n -i -B2 -A6 'guard' out/ps4sdio.map | head -60 || true
 # no section without characteristics may reach a release (od only: the runner has no usable python)
 u() { od -An -t u$2 -j $1 -N $2 out/ps4sdio.sys | tr -d ' '; }
 pe=$(u 60 4); n=$(u $((pe + 6)) 2); sh=$((pe + 24 + $(u $((pe + 20)) 2)))
