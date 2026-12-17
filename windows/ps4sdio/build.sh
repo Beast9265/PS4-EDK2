@@ -38,16 +38,15 @@ clang-cl /nologo /c /O2 /W4 /WX- /GS- /Gy /Zi /kernel /Zc:wchar_t- \
   /imsvc "$KM" /imsvc "$SH" /imsvc "$CRT" \
   ps4sdio.c /Foout/ps4sdio.obj
 clang-cl /nologo /c /O2 /GS- /kernel -fno-builtin crt.c /Foout/crt.obj
-# BufferOverflowFastFailK.lib (the /GS and range-check helpers clang-cl still calls) brings _guard_c / _guard_d,
-# which lld-link wrote with no characteristics at all; loading the driver then stopped Windows with
-# MEMORY_MANAGEMENT (0x1A, 0x3000, at the _guard_c page).  /section gives them read access; the check after
-# the link keeps a section without characteristics out of a release.
-lld-link /nologo /driver /subsystem:native,10.0 /entry:DriverEntry /machine:x64 \
+# _guard_check_icall_ / _guard_dispatch_icall_ (header names _guard_c / _guard_d) come from ntoskrnl.lib's
+# guard_check.obj; lld-link wrote them with no characteristics at all and loading the driver stopped Windows with
+# MEMORY_MANAGEMENT (0x1A, 0x3000, at that page).  /guard:no as in ps4wdi and ps4wlan, and if they still appear
+# they go into .text; the check after the link keeps a section without characteristics out of a release.
+lld-link /nologo /driver /guard:no /subsystem:native,10.0 /entry:DriverEntry /machine:x64 \
   /nodefaultlib /release /merge:.rdata=.text /tsaware:no /section:.text,ERP /section:.data,RWP /section:.pdata,RP /debug /pdb:out/ps4sdio.pdb \
   out/ps4sdio.obj out/crt.obj "$LIB/ntoskrnl.lib" "$LIB/hal.lib" "$LIB/wdmsec.lib" "$LIB/ksecdd.lib" "$LIB/BufferOverflowFastFailK.lib" \
-  /section:_guard_c,R /section:_guard_d,R /map:out/ps4sdio.map /out:out/ps4sdio.sys
+  /merge:_guard_check_icall_=.text /merge:_guard_dispatch_icall_=.text /map:out/ps4sdio.map /out:out/ps4sdio.sys
 ls -l out/ps4sdio.sys
-grep -n -i -B2 -A6 'guard' out/ps4sdio.map | head -60 || true
 # no section without characteristics may reach a release (od only: the runner has no usable python)
 u() { od -An -t u$2 -j $1 -N $2 out/ps4sdio.sys | tr -d ' '; }
 pe=$(u 60 4); n=$(u $((pe + 6)) 2); sh=$((pe + 24 + $(u $((pe + 20)) 2)))
