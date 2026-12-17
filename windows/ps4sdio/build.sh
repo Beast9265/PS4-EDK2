@@ -38,8 +38,22 @@ clang-cl /nologo /c /O2 /W4 /WX- /GS- /Gy /Zi /kernel /Zc:wchar_t- \
   /imsvc "$KM" /imsvc "$SH" /imsvc "$CRT" \
   ps4sdio.c /Foout/ps4sdio.obj
 clang-cl /nologo /c /O2 /GS- /kernel -fno-builtin crt.c /Foout/crt.obj
+# _guard_c / _guard_d come from BufferOverflowFastFailK.lib.  Left on their own, lld-link wrote them with no
+# characteristics at all (not even readable), and loading the driver stopped Windows with MEMORY_MANAGEMENT
+# (0x1A, 0x3000, at the _guard_c page): they go into .text with the rest of the read-only data.
 lld-link /nologo /driver /subsystem:native,10.0 /entry:DriverEntry /machine:x64 \
-  /nodefaultlib /release /merge:.rdata=.text /tsaware:no /section:.text,ERP /section:.data,RWP /section:.pdata,RP /debug /pdb:out/ps4sdio.pdb \
+  /nodefaultlib /release /merge:.rdata=.text /merge:_guard_c=.text /merge:_guard_d=.text /tsaware:no /section:.text,ERP /section:.data,RWP /section:.pdata,RP /debug /pdb:out/ps4sdio.pdb \
   out/ps4sdio.obj out/crt.obj "$LIB/ntoskrnl.lib" "$LIB/hal.lib" "$LIB/wdmsec.lib" "$LIB/ksecdd.lib" "$LIB/BufferOverflowFastFailK.lib" \
   /out:out/ps4sdio.sys
 ls -l out/ps4sdio.sys
+# no section without characteristics may reach a release
+python3 - out/ps4sdio.sys <<'PY'
+import struct, sys
+b = open(sys.argv[1], 'rb').read()
+pe = struct.unpack_from('<I', b, 0x3C)[0]
+n = struct.unpack_from('<H', b, pe + 6)[0]
+sh = pe + 24 + struct.unpack_from('<H', b, pe + 20)[0]
+bad = [b[sh + i * 40:sh + i * 40 + 8].rstrip(b'\0').decode() for i in range(n) if struct.unpack_from('<I', b, sh + i * 40 + 36)[0] == 0]
+if bad:
+    sys.exit('ps4sdio.sys: sections without characteristics: ' + ', '.join(bad))
+PY
