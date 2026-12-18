@@ -1,7 +1,7 @@
 name: Baikal firmware bring-up
 on:
   push:
-    branches: [baikal-win11-bringup, baikal-win11-usb]
+    branches: [baikal-win11-bringup, baikal-win11-usb, baikal-win11-storage]
   workflow_dispatch:
 
 permissions:

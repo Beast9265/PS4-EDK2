@@ -22,6 +22,7 @@
 #include <Library/BaseLib.h>
 #include <Library/BaseMemoryLib.h>
 #include <Library/DebugLib.h>
+#include <Library/PrintLib.h>
 #include <Library/MemoryAllocationLib.h>
 #include <Library/UefiBootServicesTableLib.h>
 #include <Library/IoLib.h>
@@ -348,6 +349,11 @@ UINT64  mHvXhcPage;   // physical address of the AP table (HvExit.c)
 STATIC UINTN                  mHvTramp;
 STATIC BOOLEAN                mHvLaunched;
 STATIC BOOLEAN                mBaikalBringup;
+STATIC CONST CHAR16           *mDiskPrepStep = L"not attempted";
+STATIC EFI_STATUS             mDiskPrepStatus = EFI_NOT_READY;
+STATIC UINT32                 mDiskBarLo, mDiskBarHi;
+STATIC UINTN                  mDiskImageCount;
+STATIC UINT64                 mDiskIoAlign;
 
 // Small cumulative boot-stage indicator for this Baikal bring-up branch.
 // Use the already reserved phase4 scanout only, never call GOP after EBS.
@@ -758,41 +764,77 @@ HvDiskPrepare (
   UINTN                   MapPages;
   UINTN                   Pages;
 
+  EFI_STATUS Status;
+
   ZeroMem (&gHvDisk, sizeof (gHvDisk));
+  mDiskPrepStep = L"drive key HOB";
+  mDiskPrepStatus = EFI_NOT_FOUND;
+  mDiskBarLo = Cf8Read (0x14, 7, 0x18);
+  mDiskBarHi = Cf8Read (0x14, 7, 0x1C);
   Hob = GetFirstGuidHob (&KeyGuid);
-  if ((Hob == NULL) ||
-      EFI_ERROR (gBS->LocateHandleBuffer (ByProtocol, &ImgGuid, NULL, &Count, &Handles)))
-  {
+  if (Hob == NULL || GET_GUID_HOB_DATA_SIZE (Hob) < sizeof (PS4_HDD_KEY_HOB)) {
     return;
   }
 
-  // the first image is the guest's disk (not one of the firmware's NV files: ps4tpm.nv, ps4setup.nv)
+  mDiskPrepStep = L"locate image handles";
+  Status = gBS->LocateHandleBuffer (ByProtocol, &ImgGuid, NULL, &Count, &Handles);
+  mDiskPrepStatus = Status;
+  if (EFI_ERROR (Status)) {
+    return;
+  }
+  mDiskImageCount = Count;
+
+  // Pick the first real image; ignore private settings/TPM files.
+  mDiskPrepStep = L"usable image protocol";
+  mDiskPrepStatus = EFI_NOT_FOUND;
   for (Index = 0; Index < Count; Index++) {
     if (!EFI_ERROR (gBS->HandleProtocol (Handles[Index], &ImgGuid, (VOID **)&Img)) &&
-        (AsciiStrCmp (Img->Name, "ps4tpm.nv") != 0) && (AsciiStrCmp (Img->Name, "ps4setup.nv") != 0))
+        (AsciiStrCmp (Img->Name, "ps4tpm.nv") != 0) &&
+        (AsciiStrCmp (Img->Name, "ps4setup.nv") != 0) &&
+        !EFI_ERROR (gBS->HandleProtocol (Handles[Index], &gEfiBlockIoProtocolGuid, (VOID **)&BlockIo)) &&
+        Img->Crypt != NULL && Img->Extents != NULL && Img->ExtentCount != 0 &&
+        Img->Sectors != 0 && BlockIo->Media != NULL && BlockIo->Media->MediaPresent &&
+        BlockIo->Media->BlockSize == HV_DISK_SECTOR)
     {
-      Handles[0] = Handles[Index];
       break;
     }
   }
 
-  if (EFI_ERROR (gBS->HandleProtocol (Handles[0], &ImgGuid, (VOID **)&Img)) ||
-      (AsciiStrCmp (Img->Name, "ps4tpm.nv") == 0) || (AsciiStrCmp (Img->Name, "ps4setup.nv") == 0) ||
-      EFI_ERROR (gBS->HandleProtocol (Handles[0], &gEfiBlockIoProtocolGuid, (VOID **)&BlockIo)) ||
-      (Img->Crypt == NULL) || (Img->ExtentCount == 0))
-  {
-    FreePool (Handles);
+  FreePool (Handles);
+  if (Index == Count) {
     return;
   }
 
-  FreePool (Handles);
+  gHvDisk.Sectors = Img->Sectors;
+  gHvDisk.ExtentCount = Img->ExtentCount;
+  gHvDisk.Writable = Img->Writable ? 1 : 0;
+  mDiskIoAlign = BlockIo->Media->IoAlign;
+
+  // A 32-bit BAR has no high dword. The old code always concatenated BAR3.
+  // Retain the below-4GiB requirement of the existing host MMIO path.
+  mDiskPrepStep = L"AHCI BAR2";
+  mDiskPrepStatus = EFI_UNSUPPORTED;
+  if ((mDiskBarLo & 1) != 0 || mDiskBarLo == 0xFFFFFFFFU) {
+    return;
+  }
+  gHvDisk.Abar = mDiskBarLo & ~0xFULL;
+  if ((mDiskBarLo & 6) == 4) {
+    gHvDisk.Abar |= LShiftU64 (mDiskBarHi, 32);
+  }
+  if (gHvDisk.Abar == 0 || gHvDisk.Abar >= SIZE_4GB ||
+      gHvDisk.Abar + SIZE_2MB > SIZE_4GB) {
+    return;
+  }
 
   // command list, received FIS, command table, bounce buffer and the map:
-  // below 2 GiB (the HBA takes 31-bit addresses), away from every OS
+  // below 2 GiB (the HBA takes 31-bit addresses), away from every OS.
+  mDiskPrepStep = L"reserve DMA memory";
   MapPages = EFI_SIZE_TO_PAGES (Img->ExtentCount * sizeof (PS4_IMG_EXTENT));
   Pages    = 3 + EFI_SIZE_TO_PAGES (HV_DISK_MAX_SECTORS * HV_DISK_SECTOR) + MapPages;
   Mem      = SIZE_2GB - 1;
-  if (EFI_ERROR (gBS->AllocatePages (AllocateMaxAddress, EfiReservedMemoryType, Pages, &Mem))) {
+  Status = gBS->AllocatePages (AllocateMaxAddress, EfiReservedMemoryType, Pages, &Mem);
+  mDiskPrepStatus = Status;
+  if (EFI_ERROR (Status)) {
     return;
   }
 
@@ -803,20 +845,25 @@ HvDiskPrepare (
   gHvDisk.Bounce  = Mem + 3 * EFI_PAGE_SIZE;
   gHvDisk.Extents = gHvDisk.Bounce + HV_DISK_MAX_SECTORS * HV_DISK_SECTOR;
   CopyMem ((VOID *)(UINTN)gHvDisk.Extents, Img->Extents, Img->ExtentCount * sizeof (PS4_IMG_EXTENT));
-  gHvDisk.ExtentCount = Img->ExtentCount;
-  gHvDisk.Sectors     = Img->Sectors;
   gHvDisk.PartStart   = Img->Crypt->PartitionStartLba;
   gHvDisk.IvOffset    = Img->Crypt->IvOffset;
-  gHvDisk.Writable    = Img->Writable ? 1 : 0;
-  gHvDisk.Abar        = (Cf8Read (0x14, 7, 0x18) & ~0xFULL) | LShiftU64 (Cf8Read (0x14, 7, 0x1C), 32);
   Ps4XtsSetKey (&gHvDisk.Xts, ((PS4_HDD_KEY_HOB *)GET_GUID_HOB_DATA (Hob))->Key);
 
-  // reference for the check after the take-over: the image's last sector
-  if (EFI_ERROR (BlockIo->ReadBlocks (BlockIo, BlockIo->Media->MediaId, Img->Sectors - 1, HV_DISK_SECTOR, gHvDisk.Check)) ||
-      (gHvDisk.Abar == 0) || (gHvDisk.Abar >= SIZE_4GB))
-  {
+  // Read the reference into the aligned DMA buffer, not a member of an
+  // ordinary static structure. Never expose the disk if the read fails.
+  mDiskPrepStep = L"last-sector reference read";
+  Status = BlockIo->ReadBlocks (BlockIo, BlockIo->Media->MediaId,
+                               Img->Sectors - 1, HV_DISK_SECTOR,
+                               (VOID *)(UINTN)gHvDisk.Bounce);
+  mDiskPrepStatus = Status;
+  if (EFI_ERROR (Status)) {
+    ZeroMem (&gHvDisk.Xts, sizeof (gHvDisk.Xts));
+    gBS->FreePages (Mem, Pages);
     return;
   }
+  CopyMem (gHvDisk.Check, (VOID *)(UINTN)gHvDisk.Bounce, HV_DISK_SECTOR);
+  mDiskPrepStep = L"image validated, NVMe enabled";
+  mDiskPrepStatus = EFI_SUCCESS;
 
   gHvDisk.Present = 1;
   DEBUG ((
@@ -1080,6 +1127,43 @@ HvExitBootServices (
   return Status;
 }
 
+// Temporary bring-up status before the OS takes the display. No keys or
+// sector contents are printed, and no storage is modified.
+STATIC
+VOID
+HvShowDiskPrep (
+  VOID
+  )
+{
+  CHAR16 Text[512];
+  EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL *Out;
+  EFI_ACPI_SDT_PROTOCOL *Sdt;
+  EFI_ACPI_SDT_HEADER *Hdr;
+  EFI_ACPI_TABLE_VERSION Ver;
+  UINTN Index, Key;
+  BOOLEAN Mcfg = FALSE;
+
+  if (!mBaikalBringup || gST == NULL || gST->ConOut == NULL) {
+    return;
+  }
+  if (!EFI_ERROR (gBS->LocateProtocol (&gEfiAcpiSdtProtocolGuid, NULL, (VOID **)&Sdt))) {
+    for (Index = 0; !EFI_ERROR (Sdt->GetAcpiTable (Index, &Hdr, &Ver, &Key)); Index++) {
+      if (Hdr->Signature == SIGNATURE_32 ('M', 'C', 'F', 'G')) {
+        Mcfg = TRUE;
+        break;
+      }
+    }
+  }
+  Out = gST->ConOut;
+  UnicodeSPrint (Text, sizeof (Text),
+    L"\r\nBaikal NVMe fix7\r\n%s\r\nStatus: %r  Present: %d\r\nImage handles: %u  Extents: %Lu\r\nSectors: %Lu  Writable: %d  Align: %Lu\r\nBAR2: %08x BAR3: %08x\r\nABAR: %Lx  MCFG: %s\r\n",
+    mDiskPrepStep, mDiskPrepStatus, gHvDisk.Present, mDiskImageCount,
+    gHvDisk.ExtentCount, gHvDisk.Sectors, gHvDisk.Writable, mDiskIoAlign,
+    mDiskBarLo, mDiskBarHi, gHvDisk.Abar, Mcfg ? L"present" : L"absent");
+  Out->OutputString (Out, Text);
+  gBS->Stall (8000000);
+}
+
 STATIC
 VOID
 HvLaunch (
@@ -1312,6 +1396,7 @@ HvLaunch (
     *(UINT32 *)(Vmcb + 0x0C) |= BIT24;
   }
   DEBUG ((DEBUG_INFO, "PS4HV: host at %p, entering guest mode\n", P));
+  HvShowDiskPrep ();
   HvBringupMark (5);
   Ret = ((HV_ENTER)(UINTN)(Blob + (HvEnter - HvBlobStart)))(Ctx);
   mHvLaunched = TRUE;
