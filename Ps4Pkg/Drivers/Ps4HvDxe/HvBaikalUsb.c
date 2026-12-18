@@ -13,7 +13,6 @@
 #include "HvBaikalUsb.h"
 
 UINT32 gHvBaikalCap, gHvBaikalCapSize;
-UINT64 gHvBaikalBspVmcb;
 volatile UINT32 gHvBaikalUsbActive;
 extern UINT64 mHvXhcPage;
 
@@ -101,13 +100,10 @@ HvBaikalUsbCfg (UINT8 *Vmcb, UINT32 Offset)
 VOID
 HvBaikalUsbHandoff (VOID)
 {
-  if (gHvBaikalCap == 0 || mHvXhcPage == 0 || gHvBaikalBspVmcb == 0) {
+  if (gHvBaikalCap == 0 || mHvXhcPage == 0) {
     return;
   }
   gHvBaikalUsbActive = 1;
-  // HLT intercept on BSP only. VMCB intercept clean group must be dirty.
-  *(volatile UINT32 *)(UINTN)(gHvBaikalBspVmcb + 0x0C) |= BIT24;
-  *(volatile UINT32 *)(UINTN)(gHvBaikalBspVmcb + 0xC0) = 0;
   HvPuts ("PS4HV Baikal USB polling active\n");
 }
 

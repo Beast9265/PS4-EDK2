@@ -1306,10 +1306,10 @@ HvLaunch (
   AsmWriteMsr64 (MSR_HSAVE_PA, (UINTN)P + 5 * EFI_PAGE_SIZE);
 
   HvPrepareAps (Blob, Vmcb, (UINTN)Pml4, Ctx);
-  // Only the BSP gets periodic HLT exits, and only once EBS succeeds.
-  // Save the physical VMCB address before entering the guest.
-  if (gHvBaikalCap != 0) {
-    gHvBaikalBspVmcb = (UINTN)Vmcb;
+  // The BSP alone gets bounded HLT exits. Set before its first VMRUN,
+  // after copying the AP VMCBs, so cached intercepts cannot hide the bit.
+  if (gHvBaikalCap != 0 && mHvXhcPage != 0) {
+    *(UINT32 *)(Vmcb + 0x0C) |= BIT24;
   }
   DEBUG ((DEBUG_INFO, "PS4HV: host at %p, entering guest mode\n", P));
   HvBringupMark (5);

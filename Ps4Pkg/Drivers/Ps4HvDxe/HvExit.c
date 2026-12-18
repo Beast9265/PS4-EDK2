@@ -853,7 +853,7 @@ HvExitC (
   )
 {
   HvFanTick ();
-  if (*(UINT64 *)(Vmcb + V_EXITCODE) == 0x78 && gHvBaikalUsbActive != 0) {
+  if (*(UINT64 *)(Vmcb + V_EXITCODE) == 0x78 && gHvBaikalCap != 0 && mHvXhcPage != 0) {
     // A short timed wake instead of an unbounded guest HLT gives the
     // polled controller forward progress. Keep IF=0 HLT at the same RIP.
     UINT64 Start = AsmReadTsc ();
