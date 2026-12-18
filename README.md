@@ -8,6 +8,12 @@ PS4-EDK2 lets you install and boot Windows 10 or 11 on a PlayStation 4 running G
 The **42EDK II** app creates a virtual disk on the PS4’s internal drive and starts the UEFI firmware.
 Windows sees the disk image as an NVMe drive.
 
+> [!WARNING]
+> Our drivers are incomplete and may introduce security vulnerabilities, expose your system to malware, or cause critical damage to the installed operating system.
+>
+> Given the nature of jailbreaking and this project, we assume no responsibility or liability for any damage, data loss, security issues, or other consequences that may arise. Use this software entirely at your own risk.
+
+
 > [!IMPORTANT]
 > The Windows drivers are unofficial and not signed by Microsoft. Use either the test-signing package
 > (**Secure Boot off**, test mode) or the CKS package (**Secure Boot on**, custom kernel signers; unofficial on Windows 10).
