@@ -834,7 +834,6 @@ void kmain(void *bp, uint64_t magic, uint64_t action)
 				__asm__ volatile("cli; hlt");
 		}
 	}
-	icc_led(0, 0, 0xff);   /* orange: phase4 active */
 	/* Warm: an OS ran.  Cold: Orbis' GPU state survives the kexec loader's
 	 * partial reset (amdgpu then sees SDMA "illegal instruction" and fence
 	 * timeouts).  Either way, bring the GPU / southbridge to a clean state;

@@ -490,7 +490,7 @@ int main(void)
         char *ec = NULL; unsigned long long ec_size = 0; char ewhere[128];
         if (read_first("earlycon.txt", &ec, &ec_size, ewhere, sizeof(ewhere)) == 0 && ec_size > 0 && ec[0] == '1' &&
             (ec_size == 1 || ec[1] == '\n' || ec[1] == '\r'))
-            append(cmdline, sizeof(cmdline), " ps4.earlycon=1");
+            append(cmdline, sizeof(cmdline), " ps4.earlycon=0");
         else
             append(cmdline, sizeof(cmdline), " ps4.earlycon=0");
     }

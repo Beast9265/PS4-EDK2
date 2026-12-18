@@ -11,7 +11,7 @@ cd "$ROOT/edk2"
 export WORKSPACE=$PWD PACKAGES_PATH="$PWD:$ROOT"
 mkdir -p "$PWD/Build/tmp"; export TMPDIR="$PWD/Build/tmp"   # /tmp has a per-user quota
 source edksetup.sh BaseTools >/dev/null
-python3 UefiPayloadPkg/UniversalPayloadBuild.py -t GCC -b DEBUG "${version_args[@]}" \
+python3 UefiPayloadPkg/UniversalPayloadBuild.py -t GCC -b RELEASE "${version_args[@]}" \
   -D TIMER_SUPPORT=LAPIC -D SERIAL_CLOCK_RATE=58500000 \
   -D SECURE_BOOT_ENABLE=TRUE -D PS2_MOUSE_ENABLE=FALSE -D NETWORK_DRIVER_ENABLE=FALSE -D BOOTSPLASH_IMAGE=TRUE -D BOOT_MANAGER_ESCAPE=TRUE \
   -p gEfiMdeModulePkgTokenSpaceGuid.PcdSerialRegisterAccessWidth=32 \
