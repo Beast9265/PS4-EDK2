@@ -43,6 +43,8 @@
 #include <Library/Ps4FanLib.h>
 #include <Library/Mn864729Lib.h>
 #include "HvFan.h"
+#include "HvBaikalUsb.h"
+extern UINT8 HvBaikalCfgPtr[], HvBaikalCapStart[], HvBaikalCapEnd[];
 
 UINT64 EFIAPI HvExitC (UINT8 *Vmcb, VOID *G);
 extern UINT8  HvApStart[], HvApEnd[], HvApGdtrBase[], HvApPm32Off[], HvApBaseImm[], HvApLm64Off[], HvApLm64Entry[], HvApPm32Entry[], HvApCr3[], HvApTarget[], HvApTable[];
@@ -1061,6 +1063,7 @@ HvExitBootServices (
     HvBringupMark (8);
     HvQuiesce147 ();
     HvDiskTakeOver ();
+    HvBaikalUsbHandoff ();
     if (mDiskNmi && (gHvDisk.Ready != 0)) {
       HvPuts (HvDiskNmiArm () ? "PS4HV disk: completions arrive as NMIs, no CPU is kept for the disk\n" :
               "PS4HV disk: no interrupt remapping, hv.disknmi stays off (the disk runs in the doorbell exit)\n");
@@ -1177,6 +1180,11 @@ HvLaunch (
     DEBUG ((DEBUG_INFO, "PS4HV: legacy glue MSI block %lx (zero on Baikal)\n", GlueMsi));
   }
   HvBringupMark (4);
+  if (mBaikalBringup && !mKeepMcfg && HvBaikalUsbInit ()) {
+    *(UINT64 *)(Blob + (HvBaikalCfgPtr - HvBlobStart)) = (UINTN)HvBaikalUsbCfg;
+    *(UINT32 *)(Blob + (HvBaikalCapStart - HvBlobStart)) = gHvBaikalCap;
+    *(UINT32 *)(Blob + (HvBaikalCapEnd - HvBlobStart)) = gHvBaikalCap + gHvBaikalCapSize;
+  }
   Ctx  = (HV_CTX *)(P + 1 * EFI_PAGE_SIZE);
   Gdt  = P + 2 * EFI_PAGE_SIZE;
   Idt  = (UINT64 *)(P + 3 * EFI_PAGE_SIZE);
@@ -1254,7 +1262,7 @@ HvLaunch (
   *(UINT64 *)(Blob + (HvFlushPtr - HvBlobStart)) = (UINTN)HvUartFlush;
   *(UINT64 *)(Blob + (HvLeavePtr - HvBlobStart)) = (UINTN)HvLeave;
   *(UINT64 *)(Blob + (HvPutcPtr - HvBlobStart))  = (UINTN)HvPutcAsm;   // ring (or synchronous, hv.uartasync=off)
-  if (mStats || mUartAsync || mDiskNmi) {
+  if (mStats || mUartAsync || mDiskNmi || gHvBaikalCap != 0) {
     *(UINT64 *)(Blob + (HvTailPtr - HvBlobStart)) = (UINTN)HvExitTail;
   }
 
@@ -1298,6 +1306,11 @@ HvLaunch (
   AsmWriteMsr64 (MSR_HSAVE_PA, (UINTN)P + 5 * EFI_PAGE_SIZE);
 
   HvPrepareAps (Blob, Vmcb, (UINTN)Pml4, Ctx);
+  // Only the BSP gets periodic HLT exits, and only once EBS succeeds.
+  // Save the physical VMCB address before entering the guest.
+  if (gHvBaikalCap != 0) {
+    gHvBaikalBspVmcb = (UINTN)Vmcb;
+  }
   DEBUG ((DEBUG_INFO, "PS4HV: host at %p, entering guest mode\n", P));
   HvBringupMark (5);
   Ret = ((HV_ENTER)(UINTN)(Blob + (HvEnter - HvBlobStart)))(Ctx);

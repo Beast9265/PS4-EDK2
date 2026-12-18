@@ -9,6 +9,8 @@
 [Sources]
   Ps4HvDxe.c
   HvExit.c
+  HvBaikalUsb.c
+  HvBaikalUsb.h
   HvDisk.c
   HvDisk.h
   HvNvme.c

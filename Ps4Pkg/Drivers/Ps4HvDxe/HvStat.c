@@ -20,6 +20,7 @@
 **/
 
 #include "HvDisk.h"
+#include "HvBaikalUsb.h"
 
 #define V_EXITCODE   0x070
 #define V_EXITINFO2  0x080
@@ -638,6 +639,7 @@ HvExitTail (
     HvStatPoll ();
   }
 
+  HvBaikalUsbPoll ();
   HvNvmeWatch ();
   HvUartPump ();
 }

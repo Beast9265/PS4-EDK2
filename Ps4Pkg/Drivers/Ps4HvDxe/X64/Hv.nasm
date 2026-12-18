@@ -69,6 +69,9 @@ global ASM_PFX(HvBar14Mask)
 global ASM_PFX(HvBar14Probe)
 global ASM_PFX(HvExitCPtr)
 global ASM_PFX(HvNvmeCfgPtr)
+global ASM_PFX(HvBaikalCfgPtr)
+global ASM_PFX(HvBaikalCapStart)
+global ASM_PFX(HvBaikalCapEnd)
 global ASM_PFX(HvRtcPtr)
 global ASM_PFX(HvArmPtr)
 global ASM_PFX(HvApMain)
@@ -425,6 +428,25 @@ HvLoop:
     and     eax, 7
     cmp     eax, 7                          ; 00:14.7
     jne     .io_other14
+    ; Baikal xHCI MSI capability: the guest's message is shadowed in C,
+    ; while real MSI is disabled. The other PCI registers keep the old path.
+    mov     rax, [rel ASM_PFX(HvBaikalCfgPtr)]
+    test    rax, rax
+    jz      .io_usb_normal
+    mov     edx, r13d
+    and     edx, 0xFC
+    add     edx, r12d
+    cmp     edx, [rel ASM_PFX(HvBaikalCapStart)]
+    jb      .io_usb_normal
+    cmp     edx, [rel ASM_PFX(HvBaikalCapEnd)]
+    jae     .io_usb_normal
+    mov     rcx, rsi
+    sub     rsp, 40
+    call    rax
+    add     rsp, 40
+    mov     rsi, [rsp + F_VMCB]
+    jmp     .io_done
+.io_usb_normal:
     mov     eax, r13d
     and     eax, 0xFC
     cmp     eax, 0x10                       ; BAR0..BAR5: pin to boot values
@@ -1099,6 +1121,9 @@ ASM_PFX(HvBar14Probe): times 48 dd 0
     align 8
 ASM_PFX(HvGlueMsi):   dq 0
 ASM_PFX(HvExitCPtr):  dq 0
+ASM_PFX(HvBaikalCfgPtr): dq 0
+ASM_PFX(HvBaikalCapStart): dd 0
+ASM_PFX(HvBaikalCapEnd): dd 0
 ASM_PFX(HvNvmeCfgPtr): dq 0                   ; HvNvmeCfgIo (HvNvme.c), 0: no image disk
 ASM_PFX(HvRtcPtr):     dq 0                   ; HvRtcIo (HvRtc.c), 0: ports 0x70-0x73 not intercepted
 ASM_PFX(HvArmPtr):    dq 0

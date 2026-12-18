@@ -15,7 +15,9 @@
 #include "HvDisk.h"
 #include "HvTpm.h"
 #include <Library/BaseMemoryLib.h>
+#include <Library/BaseLib.h>
 #include "HvFan.h"
+#include "HvBaikalUsb.h"
 
 #define V_EXITCODE   0x070
 #define V_EXITINFO1  0x078
@@ -851,6 +853,20 @@ HvExitC (
   )
 {
   HvFanTick ();
+  if (*(UINT64 *)(Vmcb + V_EXITCODE) == 0x78 && gHvBaikalUsbActive != 0) {
+    // A short timed wake instead of an unbounded guest HLT gives the
+    // polled controller forward progress. Keep IF=0 HLT at the same RIP.
+    UINT64 Start = AsmReadTsc ();
+    UINTN Spin;
+    for (Spin = 0; Spin < 100000 && AsmReadTsc () - Start < gHvTscPerSec / 10000; Spin++) {
+      CpuPause ();
+    }
+    if ((*(UINT64 *)(Vmcb + 0x570) & BIT9) != 0) {
+      UINT64 Next = *(UINT64 *)(Vmcb + V_NRIP);
+      *(UINT64 *)(Vmcb + V_RIP) = Next ? Next : *(UINT64 *)(Vmcb + V_RIP) + 1;
+    }
+    return TRUE;
+  }
   gHvLastExit[(*(volatile UINT32 *)(UINTN)(LAPIC + 0x20) >> 24) & 7] =
     0x80000000U | (UINT32)*(UINT64 *)(Vmcb + V_EXITCODE);                // for HvLeave's report (HvStat.c)
   if (*(UINT64 *)(Vmcb + V_EXITCODE) == 0x18) {    // MOV CR8, reg
