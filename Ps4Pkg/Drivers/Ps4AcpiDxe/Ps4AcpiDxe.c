@@ -718,7 +718,10 @@ Ps4ApplyProfile (
       UINT32  Sig = Hdr->Signature;
       EFI_STATUS  St = AcpiTable->UninstallAcpiTable (AcpiTable, Key);
       DEBUG ((DEBUG_INFO, "PS4 ACPI: profile: drop %-4.4a: %r\n", (CHAR8 *)&Sig, St));
-      continue;   // list shifted, same index again
+      if (EFI_ERROR (St)) {
+        Index++;  // failed removal leaves the table in the list; do not spin forever
+      }
+      continue;   // on success the list shifted, same index again
     }
 
     Index++;
@@ -740,7 +743,11 @@ Ps4AcpiReadyToBoot (
   Mask = PROF_DEFAULT;
   Ps4ApplyProfile (Mask);
 #ifndef PS4_ACPI_GEN_TEST
-  Ps4IccSetLed (0x00, 0xFF, 0x00);   // solid white: handing over to OS
+  // The Baikal early-boot LED transaction has already caused faults on this
+  // console. The handoff indicator is optional; do not repeat it here.
+  if (!Ps4SbIsBaikal ()) {
+    Ps4IccSetLed (0x00, 0xFF, 0x00);   // solid white: handing over to OS
+  }
 #endif
 }
 

@@ -26,6 +26,7 @@
 #include <Library/UefiBootServicesTableLib.h>
 #include <Library/IoLib.h>
 #include <Library/Ps4SbLib.h>
+#include <Ps4EarlyCon.h>
 #include <Library/TimerLib.h>
 #include <Protocol/AcpiTable.h>
 #include <Protocol/AcpiSystemDescriptionTable.h>
@@ -284,8 +285,11 @@ HvPciSetup (
       }
 
       if (!mKeepMcfg && (Hdr->Signature == SIGNATURE_32 ('M', 'C', 'F', 'G'))) {
-        DEBUG ((DEBUG_INFO, "PS4HV: MCFG hidden from Windows: %r\n", Tbl->UninstallAcpiTable (Tbl, Key)));
-        Index--;   // list shifted
+        EFI_STATUS RemoveStatus = Tbl->UninstallAcpiTable (Tbl, Key);
+        DEBUG ((DEBUG_INFO, "PS4HV: MCFG hidden from Windows: %r\n", RemoveStatus));
+        if (!EFI_ERROR (RemoveStatus)) {
+          Index--;   // list shifted only on success
+        }
         continue;
       }
 
@@ -293,8 +297,11 @@ HvPciSetup (
       // AMD-Vi itself (Windows' DMA remapping fails 14.7 before its driver
       // ever touches the controller).
       if (Hdr->Signature == SIGNATURE_32 ('I', 'V', 'R', 'S')) {
-        DEBUG ((DEBUG_INFO, "PS4HV: IVRS hidden from guest: %r\n", Tbl->UninstallAcpiTable (Tbl, Key)));
-        Index--;
+        EFI_STATUS RemoveStatus = Tbl->UninstallAcpiTable (Tbl, Key);
+        DEBUG ((DEBUG_INFO, "PS4HV: IVRS hidden from guest: %r\n", RemoveStatus));
+        if (!EFI_ERROR (RemoveStatus)) {
+          Index--;
+        }
       }
     }
   }
@@ -338,6 +345,44 @@ UINT64  mHvXhcPte;    // its NPT entry: not present until the OS runs the contro
 UINT64  mHvXhcPage;   // physical address of the AP table (HvExit.c)
 STATIC UINTN                  mHvTramp;
 STATIC BOOLEAN                mHvLaunched;
+STATIC BOOLEAN                mBaikalBringup;
+
+// Small cumulative boot-stage indicator for this Baikal bring-up branch.
+// Use the already reserved phase4 scanout only, never call GOP after EBS.
+// The boot manager may repaint it; absence of a marker is not proof of failure.
+STATIC
+VOID
+HvBringupMark (
+  IN UINTN Stage
+  )
+{
+  CONST PS4_EARLY_CON *Con = (CONST PS4_EARLY_CON *)(UINTN)PS4_EARLY_CON_PHYS;
+  volatile UINT32 *Fb;
+  UINTN X, Y, I, Left, Top;
+
+  if (!mBaikalBringup || Stage > 9 ||
+      Con->Signature != PS4_EARLY_CON_SIGNATURE || Con->Version != PS4_EARLY_CON_VERSION ||
+      (Con->DisplayUp & PS4_ECON_UP_SURFACE) == 0 ||
+      Con->Width < 180 || Con->Width > 4096 || Con->Height < 24 || Con->Height > 2160 ||
+      Con->Pitch < Con->Width || Con->Pitch > 4096 ||
+      Con->FbCpu < 0x100000000ULL || Con->FbCpu >= 0x200000000ULL ||
+      (Con->FbCpu & 3) != 0 ||
+      Con->FbCpu + (UINT64)Con->Pitch * Con->Height * 4 > 0x200000000ULL) {
+    return;
+  }
+  Fb = (volatile UINT32 *)(UINTN)Con->FbCpu;
+  Left = Con->Width - 9 * 18 - 8;
+  Top = Con->Height - 24;
+  for (I = 0; I < 9; I++) {
+    for (Y = 0; Y < 16; Y++) {
+      for (X = 0; X < 16; X++) {
+        Fb[(Top + Y) * Con->Pitch + Left + I * 18 + X] =
+          (X == 0 || X == 15 || Y == 0 || Y == 15) ? 0x00FFFFFF :
+          (I < Stage ? 0x0000FF00 : 0x00202020);
+      }
+    }
+  }
+}
 STATIC EFI_EXIT_BOOT_SERVICES  mOrigEbs;
    // physical address of the APIC page's nested PTE (HvExit.c)
 
@@ -1010,8 +1055,10 @@ HvExitBootServices (
 {
   EFI_STATUS  Status;
 
+  HvBringupMark (7);
   Status = mOrigEbs (ImageHandle, MapKey);
   if (!EFI_ERROR (Status)) {
+    HvBringupMark (8);
     HvQuiesce147 ();
     HvDiskTakeOver ();
     if (mDiskNmi && (gHvDisk.Ready != 0)) {
@@ -1024,6 +1071,9 @@ HvExitBootServices (
     HvStartAps ();
   }
 
+  if (!EFI_ERROR (Status)) {
+    HvBringupMark (9);
+  }
   return Status;
 }
 
@@ -1053,6 +1103,7 @@ HvLaunch (
   HvDiskPrepare ();
 #endif
 
+  HvBringupMark (3);
   AsmCpuid (0x80000001, NULL, NULL, &Ecx, NULL);
   VmCr = AsmReadMsr64 (MSR_VM_CR);
   AsmCpuid (0x8000000A, &Rev, &Ebx, NULL, &Edx);
@@ -1111,15 +1162,21 @@ HvLaunch (
     ((UINT32 *)(Blob + (HvBar147 - HvBlobStart)))[B] = IoRead32 (0xCFC);
   }
   {
-    // Aeolia/Belize glue: 00:14.4 BAR4, MSI block at +0x1C8400 (Linux sb-aeolia.c)
-    UINT64  Bar4 = Cf8Read (0x14, 4, 0x20) & ~0xFull;
-
+    // Baikal BAR4 is not the Aeolia/Belize MSI aperture. Do not let the
+    // guest MSI mirroring path write to an unrelated register window.
+    // Native Baikal IRQ acknowledgement/delivery still requires a port.
+    UINT64 GlueMsi = 0;
+    if (!mBaikalBringup) {
+      UINT64 Bar4 = Cf8Read (0x14, 4, 0x20) & ~0xFull;
+      GlueMsi = Bar4 ? Bar4 + 0x1C8400 : 0;
+    }
 #ifndef PS4_HV_QEMU
-    mGlueMsi = Bar4 ? Bar4 + 0x1C8400 : 0;
+    mGlueMsi = GlueMsi;
 #endif
-    *(UINT64 *)(Blob + (HvGlueMsi - HvBlobStart)) = Bar4 ? Bar4 + 0x1C8400 : 0;
-    DEBUG ((DEBUG_INFO, "PS4HV: glue MSI block at %lx (14.7 MSI mirrored)\n", Bar4 ? Bar4 + 0x1C8400 : 0));
+    *(UINT64 *)(Blob + (HvGlueMsi - HvBlobStart)) = GlueMsi;
+    DEBUG ((DEBUG_INFO, "PS4HV: legacy glue MSI block %lx (zero on Baikal)\n", GlueMsi));
   }
+  HvBringupMark (4);
   Ctx  = (HV_CTX *)(P + 1 * EFI_PAGE_SIZE);
   Gdt  = P + 2 * EFI_PAGE_SIZE;
   Idt  = (UINT64 *)(P + 3 * EFI_PAGE_SIZE);
@@ -1242,8 +1299,10 @@ HvLaunch (
 
   HvPrepareAps (Blob, Vmcb, (UINTN)Pml4, Ctx);
   DEBUG ((DEBUG_INFO, "PS4HV: host at %p, entering guest mode\n", P));
+  HvBringupMark (5);
   Ret = ((HV_ENTER)(UINTN)(Blob + (HvEnter - HvBlobStart)))(Ctx);
   mHvLaunched = TRUE;
+  HvBringupMark (6);
   {
     // Ps4IommuDxe switches the IOMMU off at ExitBootServices unless the
     // hypervisor runs: the guest's 00:14.7 interrupts need the remapping table
@@ -1317,6 +1376,7 @@ HvImageLoaded (
         }
         FreePool (Handles);
         gBS->CloseEvent (Event);
+        HvBringupMark (2);
         HvLaunch ();
         return;
       }
@@ -1355,6 +1415,15 @@ HvReadyToBoot (
     mUartAsync = Cfg.HvUartAsync;
     mIoCore    = Cfg.HvIoCore && !mOneCpu;
     mDiskNmi   = Cfg.HvDiskNmi;
+#ifndef PS4_HV_QEMU
+    mBaikalBringup = Ps4SbIsBaikal ();
+    if (mBaikalBringup) {
+      // The NMI path programs the legacy glue interrupt registers.
+      // Keep synchronous disk I/O until Baikal routing is implemented.
+      mDiskNmi = FALSE;
+    }
+#endif
+    HvBringupMark (1);
 
     // ICC mailbox for the fan curve (Aeolia / Belize / Baikal) + dynamic UART
     CopyMem (&mHvFan.Config, &Cfg, sizeof (Cfg));
