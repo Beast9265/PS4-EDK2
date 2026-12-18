@@ -1,0 +1,54 @@
+name: Baikal firmware bring-up
+on:
+  push:
+    branches: [baikal-win11-bringup]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  firmware:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      EDK2_TAG: edk2-stable202611
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+          persist-credentials: false
+      - name: Build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential nasm acpica-tools uuid-dev python3 clang lld llvm openssl
+      - name: Prepare EDK2
+        run: |
+          git clone --depth 1 -b "$EDK2_TAG" https://github.com/tianocore/edk2.git edk2
+          git -C edk2 submodule update --init --depth 1
+          git -C edk2 apply --check ../patches/edk2/ps4-edk2.patch
+          git -C edk2 apply ../patches/edk2/ps4-edk2.patch
+          make -C edk2/BaseTools -j"$(nproc)"
+      - name: Firmware
+        run: |
+          export PS4_VERSION="dev-${GITHUB_SHA:0:8}"
+          ./build-upl.sh || { tail -100 upl-build.log; exit 1; }
+          make -C phase4 clean
+          make -C phase4 build/upl.h
+          make -C phase4 -j"$(nproc)" build/payload.bin build/bzImage
+          ./payload/build.sh
+          mkdir -p out
+          cp payload/linux/payloads/ps4-uefi.bin out/
+          cp phase4/build/bzImage out/phase4-bzImage
+          (cd out && sha256sum ps4-uefi.bin phase4-bzImage > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: baikal-win11-firmware
+          path: out/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: baikal-firmware-build-log
+          path: upl-build.log
+          if-no-files-found: ignore
