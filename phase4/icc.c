@@ -5,14 +5,13 @@
  */
 #include <stdint.h>
 #include "icc.h"
+#include "sb.h"
 
 #pragma GCC visibility push(hidden)
 
 void puts_(const char *s);
 void kv(const char *k, uint64_t v);
 
-#define ICC_REGS_OFF  0x184000
-#define ICC_SPM_OFF   0x2c000
 #define REG_DOORBELL  0x804
 #define REG_STATUS    0x814
 #define ST_MSG        0x01
@@ -25,24 +24,18 @@ void kv(const char *k, uint64_t v);
 
 static uint64_t regs, spm;
 
-static inline void outl_(uint16_t p, uint32_t v) { __asm__ volatile("outl %0, %1" : : "a"(v), "Nd"(p)); }
-static inline uint32_t inl_(uint16_t p) { uint32_t v; __asm__ volatile("inl %1, %0" : "=a"(v) : "Nd"(p)); return v; }
-static uint32_t cfg(uint32_t dev, uint32_t fn, uint32_t off)
-{
-	outl_(0xCF8, 0x80000000u | (dev << 11) | (fn << 8) | (off & 0xFC));
-	return inl_(0xCFC);
-}
 static inline uint32_t r32(uint64_t a) { return *(volatile uint32_t *)a; }
 static inline void w32(uint64_t a, uint32_t v) { *(volatile uint32_t *)a = v; }
 static inline void w8(uint64_t a, uint8_t v) { *(volatile uint8_t *)a = v; }
 
 int icc_init(void)
 {
-	uint32_t glue = cfg(0x14, 4, 0x20) & ~0xFu, mem = cfg(0x14, 6, 0x24) & ~0xFu;
-	if (!glue || !mem)
+	uint64_t r = ps4_icc_regs_base();
+	uint64_t s = ps4_icc_spm_base();
+	if (!r || !s)
 		return -1;
-	regs = (uint64_t)glue + ICC_REGS_OFF;
-	spm = (uint64_t)mem + ICC_SPM_OFF;
+	regs = r;
+	spm = s;
 	return 0;
 }
 

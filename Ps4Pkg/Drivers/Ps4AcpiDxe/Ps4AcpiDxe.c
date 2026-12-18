@@ -24,6 +24,7 @@
 #include <Protocol/AcpiSystemDescriptionTable.h>
 #include <IndustryStandard/Acpi.h>
 #include <IndustryStandard/HighPrecisionEventTimerTable.h>
+#include <IndustryStandard/SerialPortConsoleRedirectionTable.h>
 #include <Library/BaseLib.h>
 #include <Library/BaseMemoryLib.h>
 #include <Library/DebugLib.h>
@@ -42,6 +43,10 @@
 #include <Guid/Ps4GpuFw.h>
 #ifndef PS4_ACPI_GEN_TEST
 #include <Library/Ps4IccLib.h>
+#include <Library/Ps4SbLib.h>
+#else
+#define Ps4SbGetUartBase()  0xD0340000ULL
+#define Ps4SbGetHpetBase()  0xD0382000ULL
 #endif
 #include <Protocol/MpService.h>
 
@@ -879,17 +884,28 @@ Ps4AcpiDxeEntry (
     }
 
     Hdr = (EFI_ACPI_SDT_HEADER *)Table;
+    if (Hdr->Signature == EFI_ACPI_5_0_SERIAL_PORT_CONSOLE_REDIRECTION_TABLE_SIGNATURE) {
+      EFI_ACPI_SERIAL_PORT_CONSOLE_REDIRECTION_TABLE  *Spcr;
+
+      Spcr                      = (EFI_ACPI_SERIAL_PORT_CONSOLE_REDIRECTION_TABLE *)Table;
+      Spcr->BaseAddress.Address = Ps4SbGetUartBase ();
+      DEBUG ((DEBUG_INFO, "PS4 ACPI: SPCR UART base %lx\n", Spcr->BaseAddress.Address));
+    }
+
     if (Hdr->Signature == EFI_ACPI_3_0_HIGH_PRECISION_EVENT_TIMER_TABLE_SIGNATURE) {
       EFI_ACPI_HIGH_PRECISION_EVENT_TIMER_TABLE_HEADER  *Hpet;
+      UINT64                                            HpetBase;
 
-      Hpet                    = (EFI_ACPI_HIGH_PRECISION_EVENT_TIMER_TABLE_HEADER *)Table;
-      Hpet->EventTimerBlockId = MmioRead32 ((UINTN)PS4_HPET_BASE);   // GCAP_ID low dword
-      DEBUG ((DEBUG_INFO, "PS4 ACPI: HPET GCAP_ID %08x period %d fs\n", Hpet->EventTimerBlockId, MmioRead32 ((UINTN)PS4_HPET_BASE + 4)));
+      HpetBase                               = Ps4SbGetHpetBase ();
+      Hpet                                   = (EFI_ACPI_HIGH_PRECISION_EVENT_TIMER_TABLE_HEADER *)Table;
+      Hpet->BaseAddressLower32Bit.Address    = HpetBase;
+      Hpet->EventTimerBlockId                = MmioRead32 ((UINTN)HpetBase);   // GCAP_ID low dword
+      DEBUG ((DEBUG_INFO, "PS4 ACPI: HPET base %lx GCAP_ID %08x period %d fs\n", HpetBase, Hpet->EventTimerBlockId, MmioRead32 ((UINTN)HpetBase + 4)));
       {
         // timer capabilities: can a comparator interrupt reach the CPU?
         // Tn_CONFIG[63:32] = IOAPIC route mask, bit 15 = FSB (MSI) delivery,
         // bit 4 = periodic capable, bit 5 = 64-bit
-        UINTN   B = (UINTN)PS4_HPET_BASE;
+        UINTN   B = (UINTN)HpetBase;
         UINT32  N = ((MmioRead32 (B) >> 8) & 0x1F) + 1;
         UINT32  T;
         UINT64  C0, C1;

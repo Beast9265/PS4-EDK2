@@ -14,6 +14,7 @@
  */
 #include <stdint.h>
 #include "gpu.h"
+#include "sb.h"
 
 #pragma GCC visibility push(hidden)
 
@@ -114,7 +115,7 @@ static inline void outb_(uint16_t p, uint8_t v) { __asm__ volatile("outb %0, %1"
  * counter runs, and whether an 8254 PIT answers at I/O 0x40. */
 void ps4_timer_probe(void)
 {
-	volatile uint32_t *h = (volatile uint32_t *)0xD0382000ULL;
+	volatile uint32_t *h = (volatile uint32_t *)ps4_hpet_base();
 	puts_("TIMERPROBE hpet gcap "); hexn(h[0], 8); puts_(" period "); hexn(h[1], 8);
 	puts_(" cfg "); hexn(h[4], 8); puts_("\n");
 	for (int t = 0; t < 4; t++) {
@@ -168,13 +169,24 @@ void ps4_gpu_prepare(uint64_t vram_mb)
 	/* GPU interrupt handler: Orbis' IH ring is still enabled */
 	w32(MMIO + 0x3E00, 0);                                   /* IH_RB_CNTL: ring off */
 	w32(MMIO + 0x3E18, 0);                                   /* IH_CNTL: off */
-	for (int i = 0; i < 8; i++)
-		w32(0xD03C844CULL + i * 4, 0);                   /* southbridge MSIs off */
-	w64(0xD0382010ULL, 0);                                   /* HPET config */
-	w64(0xD0382100ULL, 0);                                   /* HPET timers 0..3 */
-	w64(0xD0382120ULL, 0);
-	w64(0xD0382140ULL, 0);
-	w64(0xD0382160ULL, 0);
+	if (ps4_is_baikal()) {
+		/* Baikal (00:14.0..7): disable PCI config MSIs via ECAM, matching ps4-kexec-common */
+		for (int i = 0; i < 8; i++) {
+			volatile uint16_t *mc = (volatile uint16_t *)(0xF80A00E0ULL + (uint64_t)i * 0x1000ULL + 2ULL);
+			*mc &= (uint16_t)~1u;
+		}
+	} else {
+		for (int i = 0; i < 8; i++)
+			w32(0xD03C844CULL + i * 4, 0);           /* Belize/Aeolia southbridge MSIs off */
+	}
+	{
+		uint64_t hb = ps4_hpet_base();
+		w64(hb + 0x010ULL, 0);                           /* HPET config */
+		w64(hb + 0x100ULL, 0);                           /* HPET timers 0..3 */
+		w64(hb + 0x120ULL, 0);
+		w64(hb + 0x140ULL, 0);
+		w64(hb + 0x160ULL, 0);
+	}
 
 	if (vram_mb)                                             /* 0: keep the loader's */
 		configure_vram(vram_mb);

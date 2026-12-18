@@ -22,6 +22,7 @@
 #include <Library/DebugLib.h>
 #include <Library/HobLib.h>
 #include <Library/IoLib.h>
+#include <Library/Ps4SbLib.h>
 #include <Library/ResetSystemLib.h>
 #include <Library/UefiBootServicesTableLib.h>
 #include <Library/UefiRuntimeLib.h>
@@ -325,8 +326,9 @@ Ps4WarmResetSystemLibConstructor (
   }
 
   // let the OS map the UART for us (breadcrumbs at runtime)
-  Status = gDS->SetMemorySpaceAttributes (0xD0340000, SIZE_4KB, EFI_MEMORY_UC | EFI_MEMORY_RUNTIME);
-  DEBUG ((DEBUG_INFO, "PS4 warm reset: UART runtime mapping: %r\n", Status));
+  mUart  = (UINTN)Ps4SbGetUartBase ();
+  Status = gDS->SetMemorySpaceAttributes (mUart, SIZE_4KB, EFI_MEMORY_UC | EFI_MEMORY_RUNTIME);
+  DEBUG ((DEBUG_INFO, "PS4 warm reset: UART %lx runtime mapping: %r\n", (UINT64)mUart, Status));
 
   mReady = TRUE;
   DEBUG ((DEBUG_INFO, "PS4 warm reset: loader %lx entry %lx tables %lx trampoline %lx\n", mInfo.LoaderPhys, mInfo.EntryPhys, mTablesPhys, mTrampPhys));

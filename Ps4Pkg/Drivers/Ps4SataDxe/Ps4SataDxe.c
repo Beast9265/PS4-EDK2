@@ -47,6 +47,7 @@
 #include <Protocol/PciIo.h>
 
 #define PS4_BELIZE_USB_SATA  0x90CF104D      // 00:14.7: xHCI (BAR0), AHCI (BAR2), xHCI (BAR4)
+#define PS4_BAIKAL_USB_SATA  0x90DE104D      // 00:14.7: Baikal xHCI (BAR0), AHCI (BAR2), xHCI (BAR4)
 #define PS4_ABAR_SIZE        SIZE_2MB        // size of BAR2
 
 STATIC BOOLEAN  mRegistered;
@@ -240,7 +241,7 @@ OnPciIo (
         EFI_ERROR (PciIo->GetLocation (PciIo, &Seg, &Bus, &Dev, &Fn)) ||
         (Bus != 0) || (Dev != 0x14) || (Fn != 7) ||
         EFI_ERROR (PciIo->Pci.Read (PciIo, EfiPciIoWidthUint32, PCI_VENDOR_ID_OFFSET, 1, &Id)) ||
-        (Id != PS4_BELIZE_USB_SATA))
+        ((Id != PS4_BELIZE_USB_SATA) && (Id != PS4_BAIKAL_USB_SATA)))
     {
       continue;
     }

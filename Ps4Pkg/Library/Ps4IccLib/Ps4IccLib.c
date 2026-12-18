@@ -12,13 +12,14 @@
 #include <Library/DebugLib.h>
 #include <Library/IoLib.h>
 #include <Library/PciCf8Lib.h>
+#include <Library/Ps4SbLib.h>
 #include <Library/TimerLib.h>
 
 #define ICC_BUS            0
 #define ICC_DEV            0x14
-#define ICC_FN_GLUE        4       // 104D:90CC
-#define ICC_FN_MEM         6       // 104D:90CE
-#define ICC_GLUE_BAR_OFF   0x20    // BAR4 (32-bit)
+#define ICC_FN_GLUE        4       // Aeolia 90A1 / Belize 90CC / Baikal 90DB
+#define ICC_FN_MEM         6       // Aeolia 90A3 / Belize 90CE / Baikal 90DD
+#define ICC_GLUE_BAR_OFF   0x20    // BAR4 (Aeolia/Belize); Baikal uses BAR2 (0x18)
 #define ICC_MEM_BAR_OFF    0x24    // BAR5 (32-bit)
 
 #define ICC_REGS_OFFSET    0x184000
@@ -93,29 +94,14 @@ Ps4IccInit (
   VOID
   )
 {
-  UINT32  Glue;
-  UINT32  Mem;
-
   if (mRegs != 0) {
     return EFI_SUCCESS;
   }
 
-  if ((PciCf8Read32 (PCI_CF8_LIB_ADDRESS (ICC_BUS, ICC_DEV, ICC_FN_GLUE, 0)) != 0x90CC104D) ||
-      (PciCf8Read32 (PCI_CF8_LIB_ADDRESS (ICC_BUS, ICC_DEV, ICC_FN_MEM, 0)) != 0x90CE104D))
-  {
-    DEBUG ((DEBUG_ERROR, "PS4 ICC: Belize glue/mem functions not found at 00:14.4/00:14.6\n"));
+  if (!Ps4SbGetIccBases (&mRegs, &mSpm)) {
+    DEBUG ((DEBUG_ERROR, "PS4 ICC: Aeolia/Belize/Baikal glue/mem functions or BARs not found at 00:14.4/00:14.6\n"));
     return EFI_NOT_FOUND;
   }
-
-  Glue = PciCf8Read32 (PCI_CF8_LIB_ADDRESS (ICC_BUS, ICC_DEV, ICC_FN_GLUE, ICC_GLUE_BAR_OFF)) & ~0xFu;
-  Mem  = PciCf8Read32 (PCI_CF8_LIB_ADDRESS (ICC_BUS, ICC_DEV, ICC_FN_MEM, ICC_MEM_BAR_OFF)) & ~0xFu;
-  if ((Glue == 0) || (Mem == 0)) {
-    DEBUG ((DEBUG_ERROR, "PS4 ICC: BARs not assigned (glue %x mem %x)\n", Glue, Mem));
-    return EFI_DEVICE_ERROR;
-  }
-
-  mRegs = (UINTN)Glue + ICC_REGS_OFFSET;
-  mSpm  = (UINTN)Mem + ICC_SPM_OFFSET;
   DEBUG ((
     DEBUG_INFO,
     "PS4 ICC: regs %lx spm %lx status %x req e/f %d/%d rep e/f %d/%d\n",

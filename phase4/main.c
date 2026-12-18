@@ -20,8 +20,10 @@
  * would hold link-time (not load-time) addresses. */
 #pragma GCC visibility push(hidden)
 
+#include "sb.h"
+
 /* ---------------- platform constants ---------------- */
-#define UART_BASE   0xd0340000UL /* 8250, MMIO32, stride 4 */
+uint64_t phase4_uart_base = 0xD0340000ULL; /* updated at kmain() for Baikal/Belize */
 #define UART_BAUD   115200
 #define ACPI_SCAN_LO 0xE0000UL
 #define ACPI_SCAN_HI 0x100000UL
@@ -122,7 +124,7 @@ static void pat_restore(void)
 /* ---------------- UART ---------------- */
 static void uart_putc(char c)
 {
-	volatile uint32_t *u = (volatile uint32_t *)UART_BASE;
+	volatile uint32_t *u = (volatile uint32_t *)phase4_uart_base;
 	for (int i = 0; i < 1000000; i++)
 		if (u[5] & 0x20)
 			break;
@@ -815,8 +817,11 @@ void kmain(void *bp, uint64_t magic, uint64_t action)
 	action &= 0xff;   /* upper bits: debug info from the trampoline */
 	int warm = magic == PS4_WARM_MAGIC;
 	setup_paging();
+	phase4_uart_base = ps4_uart_base();
 	install_idt();
 	puts_("\n\n==== ps4-uefi phase4: UPL loader ====\n");
+	if (ps4_is_baikal())
+		puts_("southbridge: Baikal (UART/HPET/ICC via 00:14.4 BAR2)\n");
 	pat_wc_setup();
 	if (warm) {
 		kv("warm re-entry, action = ", action);
@@ -940,7 +945,7 @@ void kmain(void *bp, uint64_t magic, uint64_t action)
 
 	{
 		/* What did the previous owner program into the UART? */
-		volatile uint32_t *u = (volatile uint32_t *)UART_BASE;
+		volatile uint32_t *u = (volatile uint32_t *)phase4_uart_base;
 		uint32_t lcr = u[3] & 0xff, mcr = u[4] & 0xff, lsr = u[5] & 0xff;
 		u[3] = lcr | 0x80;
 		uint32_t dll = u[0] & 0xff, dlm = u[1] & 0xff;
@@ -1118,7 +1123,7 @@ void kmain(void *bp, uint64_t magic, uint64_t action)
 	sp[4] = 1; /* UseMmio */
 	sp[5] = 4; /* RegisterStride */
 	*(uint32_t *)(sp + 6) = UART_BAUD;
-	*(uint64_t *)(sp + 10) = UART_BASE;
+	*(uint64_t *)(sp + 10) = phase4_uart_base;
 
 	uint64_t rsdp = find_rsdp();
 	kv("rsdp           = ", rsdp);

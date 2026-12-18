@@ -20,6 +20,7 @@
 #include <Library/MemoryAllocationLib.h>
 #include <Library/PciCf8Lib.h>
 #include <Library/Ps4IccLib.h>
+#include <Library/Ps4SbLib.h>
 #include <Library/RealTimeClockLib.h>
 #include <Library/TimeBaseLib.h>
 #include <Library/TimerLib.h>
@@ -28,7 +29,9 @@
 #include <Guid/EventGroup.h>
 
 #define RTC_GLUE_BAR2      PCI_CF8_LIB_ADDRESS (0, 0x14, 4, 0x18)
+#define RTC_GLUE_BAR4      PCI_CF8_LIB_ADDRESS (0, 0x14, 4, 0x20)
 #define RTC_REG_OFFSET     0x130
+#define RTC_BAIKAL_OFFSET  0x50D0
 #define RTC_EPOCH          1325376000ULL    // 2012-01-01 00:00:00 UTC
 #define RTC_VALID_AFTER    1577836800ULL    // 2020-01-01: sanity floor
 #define RTC_NVS_REPLY_SIZE 0x302
@@ -41,6 +44,7 @@ STATIC CONST CHAR16  mDaylightVariableName[] = L"RtcDaylight";
 
 STATIC UINTN      mRtcBase;        // MMIO page base (converted at SetVirtualAddressMap)
 STATIC UINTN      mRtcRegs;        // mRtcBase + page offset
+STATIC BOOLEAN    mRtcWordMode;    // TRUE on Baikal (32-bit reg at BAR4 + 0x50D0)
 STATIC INT64      mNvsOffset;      // Orbis correction (seconds)
 STATIC EFI_EVENT  mVirtualAddrChangeEvent;
 
@@ -65,6 +69,10 @@ RtcReadRaw (
 {
   UINT32  Value;
   UINTN   I;
+
+  if (mRtcWordMode) {
+    return MmioRead32 (mRtcRegs);
+  }
 
   Value = 0;
   for (I = 0; I < 4; I++) {
@@ -331,13 +339,14 @@ LibRtcInitialize (
   EFI_STATUS                       Status;
   UINT32                           Ticks;
 
-  Bar = PciCf8Read32 (RTC_GLUE_BAR2) & ~0xFu;
+  mRtcWordMode = Ps4SbIsBaikal ();
+  Bar          = PciCf8Read32 (mRtcWordMode ? RTC_GLUE_BAR4 : RTC_GLUE_BAR2) & ~0xFu;
   if ((Bar == 0) || (Bar == 0xFFFFFFF0u)) {
-    DEBUG ((DEBUG_ERROR, "PS4 RTC: glue BAR2 not assigned\n"));
+    DEBUG ((DEBUG_ERROR, "PS4 RTC: glue %a not assigned\n", mRtcWordMode ? "BAR4" : "BAR2"));
     return EFI_DEVICE_ERROR;
   }
 
-  Phys     = (UINTN)Bar + RTC_REG_OFFSET;
+  Phys     = (UINTN)Bar + (mRtcWordMode ? RTC_BAIKAL_OFFSET : RTC_REG_OFFSET);
   mRtcBase = Phys & ~(UINTN)EFI_PAGE_MASK;
   mRtcRegs = Phys;
 

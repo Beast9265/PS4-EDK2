@@ -147,6 +147,20 @@ HwPciDeviceName (
       }
     }
 
+    if ((Did >= 0x90D7) && (Did <= 0x90DE)) {
+      switch (Did) {
+        case 0x90D7: return L"Baikal ACPI";
+        case 0x90D8: return L"Baikal Ethernet";
+        case 0x90D9: return L"Baikal AHCI";
+        case 0x90DA: return L"Baikal SD/MMC";
+        case 0x90DB: return L"Baikal PCIe glue";
+        case 0x90DC: return L"Baikal DMA";
+        case 0x90DD: return L"Baikal SPM";
+        case 0x90DE: return L"Baikal USB/SATA";
+        default:     break;
+      }
+    }
+
     return L"Sony southbridge";
   }
 
@@ -181,8 +195,10 @@ Identify (
     StrCpyS (gHw.Southbridge, ARRAY_SIZE (gHw.Southbridge), L"Aeolia");
   } else if ((Sb >= 0x90C8) && (Sb <= 0x90CF)) {
     StrCpyS (gHw.Southbridge, ARRAY_SIZE (gHw.Southbridge), L"Belize");
+  } else if ((Sb >= 0x90D7) && (Sb <= 0x90DE)) {
+    StrCpyS (gHw.Southbridge, ARRAY_SIZE (gHw.Southbridge), L"Baikal");
   } else if (Sb != 0) {
-    UnicodeSPrint (gHw.Southbridge, sizeof (gHw.Southbridge), L"Baikal / unknown (104D:%04X)", Sb);
+    UnicodeSPrint (gHw.Southbridge, sizeof (gHw.Southbridge), L"Unknown (104D:%04X)", Sb);
   } else {
     StrCpyS (gHw.Southbridge, ARRAY_SIZE (gHw.Southbridge), L"not found");
   }
