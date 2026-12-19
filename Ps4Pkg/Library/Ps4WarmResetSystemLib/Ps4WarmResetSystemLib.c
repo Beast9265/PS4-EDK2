@@ -205,7 +205,8 @@ WarmEnter (
   Tramp = (PS4_WARM_TRAMPOLINE)(UINTN)Ps4WarmTrampoline;
   Crumb ('c');
   // conversion status rides in bits 8..15 of Action; the loader ignores them
-  Tramp (mTablesPhys, mInfo.EntryPhys, mInfo.BootParamsPhys, Action | ((UINT64)mConvStatus << 8));
+  Tramp (mTablesPhys, mInfo.EntryPhys, mInfo.BootParamsPhys,
+         Action | ((UINT64)mConvStatus << 8) | (EfiAtRuntime () ? PS4_WARM_FROM_OS : 0));
 }
 
 STATIC

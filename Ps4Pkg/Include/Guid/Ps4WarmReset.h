@@ -24,6 +24,7 @@
 #define PS4_WARM_ACTION_REBOOT       1  /* re-enter UEFI */
 #define PS4_WARM_ACTION_POWEROFF     2  /* ICC power off */
 #define PS4_WARM_ACTION_HARD_REBOOT  3  /* ICC restart (back to Orbis) */
+#define PS4_WARM_FROM_OS            (1ULL << 16) /* runtime reset, not Setup */
 
 typedef struct {
   unsigned long long    Signature;       /* PS4_WARM_MAGIC */

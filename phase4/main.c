@@ -637,6 +637,162 @@ static void pci_restore(struct pci_save *ps)
 	kv("pci restored   = ", ps->n);
 }
 
+/* Baikal: Windows can leave the shared USB/SATA function in a different
+ * power state and leave command/ring DMA addresses pointing at the old OS.
+ * Only run on an OS-requested warm reboot, not on a Setup reset or cold boot.
+ * Standard PCI PM, xHCI and AHCI registers only; never issue disk commands.
+ * Keep the old IOMMU mappings until the engines have stopped.
+ */
+static uint64_t warm_tsc(void)
+{
+	uint32_t lo, hi;
+	__asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
+	return ((uint64_t)hi << 32) | lo;
+}
+
+static int warm_wait(volatile uint32_t *reg, uint32_t mask,
+                     uint32_t wanted, uint32_t ms)
+{
+	uint64_t start = warm_tsc();
+	do {
+		uint32_t v = *reg;
+		if (v == 0xffffffffu)
+			return 0;
+		if ((v & mask) == wanted)
+			return 1;
+		__asm__ volatile("pause");
+	} while (warm_tsc() - start < (uint64_t)ms * 1600000ULL);
+	return 0;
+}
+
+static void warm_delay(uint32_t ms)
+{
+	uint64_t start = warm_tsc();
+	while (warm_tsc() - start < (uint64_t)ms * 1600000ULL)
+		__asm__ volatile("pause");
+}
+
+static int baikal_warm_d0(void)
+{
+	if (cfg_rd(0x14, 7, 0) != 0x90de104du)
+		return 0;
+	if (!(cfg_rd(0x14, 7, 4) & (1u << 20)))
+		return 1; /* no capability list */
+	uint32_t cap = cfg_rd(0x14, 7, 0x34) & 0xfcu;
+	for (unsigned i = 0; i < 48 && cap >= 0x40 && cap <= 0xf8; i++) {
+		uint32_t head = cfg_rd(0x14, 7, cap);
+		if (head == 0xffffffffu)
+			return 0;
+		if ((head & 0xffu) == 1) {
+			uint32_t pm = cfg_rd(0x14, 7, cap + 4);
+			if (pm == 0xffffffffu)
+				return 0;
+			kv("warm PMCSR before = ", pm & 0xffffu);
+			/* Clear D-state and PME enable, do not write one to PME status. */
+			pci_outl(0xcf8, 0x8000a700u | (cap + 4));
+			uint16_t word = (uint16_t)(pm & ~0x8103u);
+			__asm__ volatile("outw %0, %1" :: "a"(word), "Nd"((uint16_t)0xcfc));
+			warm_delay(20);
+			pm = cfg_rd(0x14, 7, cap + 4);
+			kv("warm PMCSR after  = ", pm & 0xffffu);
+			return pm != 0xffffffffu && (pm & 3) == 0;
+		}
+		uint32_t next = (head >> 8) & 0xfcu;
+		if (!next)
+			return 1;
+		if (next == cap)
+			return 0;
+		cap = next;
+	}
+	return cap == 0;
+}
+
+static uint64_t baikal_warm_bar(unsigned reg)
+{
+	uint32_t lo = cfg_rd(0x14, 7, reg);
+	if (lo == 0xffffffffu || (lo & 1))
+		return 0;
+	uint64_t base = lo & ~0xfULL;
+	if ((lo & 6) == 4)
+		base |= (uint64_t)cfg_rd(0x14, 7, reg + 4) << 32;
+	/* Only the known low PCI MMIO aperture, with room for the controller. */
+	return base >= 0x80000000ULL && base <= 0xffc00000ULL ? base : 0;
+}
+
+static int baikal_warm_xhci(uint64_t base)
+{
+	if (!base)
+		return 0;
+	uint32_t cap = *(volatile uint32_t *)(uintptr_t)base;
+	unsigned len = cap & 0xff;
+	unsigned version = cap >> 16;
+	if (len < 0x20 || (len & 3) || version < 0x90 || version > 0x200)
+		return 0;
+	volatile uint32_t *op = (volatile uint32_t *)(uintptr_t)(base + len);
+	if (op[0] == 0xffffffffu || op[1] == 0xffffffffu)
+		return 0;
+	/* Stop the old ring and interrupt generation, then reset only when halted. */
+	op[0] &= ~0x0du; /* Run/Stop, INTE, HSEE */
+	if (!warm_wait(op + 1, 1, 1, 1000))
+		return 0;
+	op[0] |= 2;
+	return warm_wait(op, 2, 0, 2000) &&
+	       warm_wait(op + 1, 0x800, 0, 2000);
+}
+
+static int baikal_warm_ahci(uint64_t base)
+{
+	if (!base)
+		return 0;
+	volatile uint32_t *h = (volatile uint32_t *)(uintptr_t)base;
+	uint32_t cap = h[0], pi = h[3];
+	if (cap == 0xffffffffu || pi == 0xffffffffu || !pi)
+		return 0;
+	h[1] &= ~2u; /* global interrupt enable off */
+	for (unsigned p = 0; p < 32; p++) {
+		if (!(pi & (1u << p)))
+			continue;
+		volatile uint32_t *port = h + (0x100 + p * 0x80) / 4;
+		port[5] = 0; /* PxIE */
+		/* Never abort an in-flight disk write. The OS should have drained
+		 * its requests before reset. Fail closed if that did not happen. */
+		if (!warm_wait(port + 0x38/4, 0xffffffffu, 0, 3000) ||
+		    !warm_wait(port + 0x34/4, 0xffffffffu, 0, 3000))
+			return 0;
+		port[6] &= ~1u; /* ST */
+		if (!warm_wait(port + 6, 1u << 15, 0, 1000))
+			return 0;
+		port[6] &= ~(1u << 4); /* FRE */
+		if (!warm_wait(port + 6, 1u << 14, 0, 1000))
+			return 0;
+		port[4] = 0xffffffffu; /* PxIS W1C */
+		port[0x30/4] = 0xffffffffu; /* PxSERR W1C */
+	}
+	h[2] = 0xffffffffu; /* global IS W1C */
+	/* No HBA reset/COMRESET or ATA commands here. DXE owns link bring-up. */
+	return 1;
+}
+
+static int baikal_warm_recover(void)
+{
+	if (cfg_rd(0x14, 7, 0) != 0x90de104du)
+		return 0;
+	uint64_t usb0 = baikal_warm_bar(0x10);
+	uint64_t sata = baikal_warm_bar(0x18);
+	uint64_t usb1 = baikal_warm_bar(0x20);
+	kv("warm xHCI BAR0 = ", usb0);
+	kv("warm AHCI BAR2 = ", sata);
+	kv("warm xHCI BAR4 = ", usb1);
+	/* Stop disk DMA first. If a second xHCI BAR is absent, skip it. */
+	int disk_ok = baikal_warm_ahci(sata);
+	int usb_ok = baikal_warm_xhci(usb0);
+	int usb1_ok = !usb1 || baikal_warm_xhci(usb1);
+	kv("warm AHCI stopped = ", disk_ok);
+	kv("warm xHCI0 reset  = ", usb_ok);
+	kv("warm xHCI1 reset  = ", usb1_ok);
+	return disk_ok && usb_ok && usb1_ok;
+}
+
 /* ---- internal drive key ----------------------------------------------
  * The PS4 Linux loader appends a cpio (newc) archive with
  * key/eap_hdd_key.bin to the initramfs; PS4 Linux reads it as
@@ -814,7 +970,8 @@ static void self_relocate(void)
 void kmain(void *bp, uint64_t magic, uint64_t action)
 {
 	self_relocate();
-	action &= 0xff;   /* upper bits: debug info from the trampoline */
+	int from_os = (action & PS4_WARM_FROM_OS) != 0;
+	action &= 0xff;   /* upper bits: runtime flag and trampoline diagnostics */
 	int warm = magic == PS4_WARM_MAGIC;
 	setup_paging();
 	phase4_uart_base = ps4_uart_base();
@@ -826,8 +983,18 @@ void kmain(void *bp, uint64_t magic, uint64_t action)
 	if (warm) {
 		kv("warm re-entry, action = ", action);
 		/* the OS's last picture would otherwise stay up until the display is set up again */
+		int recover = from_os && action == PS4_WARM_ACTION_REBOOT && ps4_is_baikal();
+		/* Return the shared function to D0 before restoring its BARs. */
+		int d0_ok = !recover || baikal_warm_d0();
 		pci_restore((struct pci_save *)(WARM_BASE + WARM_PCI_OFF));
+		phase4_uart_base = ps4_uart_base();
 		warm_notice(action);
+		if (recover && (!d0_ok || !baikal_warm_recover())) {
+			puts_("Baikal warm recovery failed; cold power cycle required\n");
+			/* Do not reuse OS DMA memory after a failed engine stop. */
+			for (;;)
+				__asm__ volatile("cli; hlt");
+		}
 		if (action == PS4_WARM_ACTION_POWEROFF || action == PS4_WARM_ACTION_HARD_REBOOT) {
 			icc_power(action == PS4_WARM_ACTION_HARD_REBOOT);
 			for (;;)
