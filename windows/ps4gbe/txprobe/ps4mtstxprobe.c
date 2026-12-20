@@ -23,6 +23,7 @@ typedef struct _TX_EXTENSION {
     KSPIN_LOCK LiveLock;
     UNICODE_STRING LiveLink;
     BOOLEAN InterfaceEnabled, ShutdownRegistered;
+    BOOLEAN StopInProgress, StopInterrupted;
     struct _MTS_LIVE_OWNER *Live;
 } TX_EXTENSION;
 typedef struct _TX_MEMORY {
@@ -1084,4 +1085,5 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT driver,PUNICODE_STRING registryPath)
     driver->DriverUnload=TxUnload;
     return STATUS_SUCCESS;
 }
+
 
