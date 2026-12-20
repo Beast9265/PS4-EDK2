@@ -1,7 +1,7 @@
-# Baikal MTS: observation build (Ethernet 1.0.0.8, glue 1.0.0.1, M2b descriptor qualification)
-These are still diagnostic probes, not a working network adapter. Ethernet 1.0.0.8 reads the PHY and may issue one exact volatile MMD30:0147 zero write
+# Baikal MTS: disconnected NDIS lifecycle build (Ethernet 1.0.0.9, glue 1.0.0.1, M3a)
+These are still diagnostic probes, not a working network adapter. Ethernet 1.0.0.9 reads the PHY and may issue one exact volatile MMD30:0147 zero write
 if the observed value is 0x0010 and all hardware checks pass. The glue remains read-only.
-**Code 10 is expected.** Use a dedicated test-mode Windows installation or
+**Expect Code 0 with media disconnected if M3a succeeds.** Prior versions intentionally returned Code 10. No Ethernet traffic yet. Use a dedicated test-mode Windows installation or
 the existing authorized CKS signing process; this branch does not change signing policy.
 
 ## Test
@@ -11,8 +11,8 @@ the existing authorized CKS signing process; this branch does not change signing
    Verify that the system stays responsive and read its PnP status before
    installing the Ethernet package via `ps4gbe/install.cmd`. (The glue is
    a newly implemented system function driver, so keep a recovery path.)
-   Confirm Ethernet DriverVer 1.0.0.8 and connect the cable. If glue 1.0.0.1 already starts, leave it installed.
-3. Wait a few seconds, run PowerShell as administrator in the extracted
+   Confirm Ethernet DriverVer 1.0.0.9 and connect the cable. If glue 1.0.0.1 already starts, leave it installed.
+3. Wait a few seconds; if Device Manager shows the adapter started, test a PnP restart once (`pnputil /restart-device` with the exact Ethernet instance ID). Then run PowerShell as administrator in the extracted
    artifact directory, and run:
    `powershell -NoProfile -ExecutionPolicy Bypass -File .\Collect-MtsProbe.ps1`
 4. Return `mts-probe.txt` and the appropriate `install.log` if installation failed.
@@ -80,10 +80,19 @@ stages 1–4 retain their formats. 1.0.0.2 adds:
   3 non-type-0 header, 4 malformed/cyclic list, 5 no PCIe capability.
   FLR advertisement and pending-transactions sample are not a shutdown
   guarantee.
+- 23 (Ethernet 1.0.0.9): standard bus device-reset interface query NTSTATUS,
+  size/version, supported-reset-type mask, reset callback present, reference released.
+  No reset call is made.
+- 24: NDIS initialization status, private receive MDLs/NBLs allocated,
+  NDIS data-buffer access checks (expected 256 each), DMA retained,
+  NBL pool allocated, DMA published (always zero).
+- 25: pause=1, restart=2, halt=3; paused/halting flags; publication always zero.
+- 26: actual MDLs/NBLs freed, unpublished DMA buffers freed, DMA registration
+  released, publication always zero. Expected 256/256/4/1 on a full halt.
 Registers are sampled individually; this is not an atomic snapshot.
 The single qualified PHY restore is the only PHY-data modification.
 No MAC control, PCI or glue writes, DMA publication, IRQ registration,
-hardcoded glue mapping or Sky2 reset from Baikal. Code 10 remains intentional.
+hardcoded glue mapping or Sky2 reset from Baikal. Prior probe-only builds intentionally returned Code 10; M3a starts disconnected only if all qualification passes.
 
 ## Hardware result: CUH-2002B, 2026-12-20
 Version 1.0.0.2 installed and returned Code 10. NDIS stages 7 and 1 showed
@@ -210,6 +219,30 @@ or manipulate bus-owned header/capability fields. Next investigate the
 Windows device-reset interface and live glue owner contract before any
 engine enable. Code 10 still intentional; only update Ethernet.
 
+## Hardware result: Ethernet 1.0.0.8, M2b (CUH-2002B)
+2026-12-20 17:17 AEDT: stages 18/19/20/21/22 all reason zero. TX and
+RX verified 256 each, zero bytes 0xc6000, all four allocations freed.
+Physical 1000 Mbps full-duplex link remains up. PCIe cap at 0x80,
+header 0x0002e010, device capabilities 0x00008560 (FLR not advertised),
+Device Control/Status 0x000b0910 (pending bit clear on sample), MSI
+present and enabled, MSI-X absent. This is not a DMA drain guarantee.
+
+## M3a: disconnected NDIS lifecycle and reset interface inventory
+Keep the verified, unpublished NDIS DMA generation through the
+adapter lifetime; qualify all 256 separate non-DMA receive MDLs/NBLs
+using the NDIS data-buffer accessor. Establish valid general attributes,
+report media disconnected, reject all sends without queueing; never
+indicate receives. Pause/restart/halt/shutdown branch before legacy
+Sky2 callbacks; common buffers are freed in reverse allocation order
+at failure/halt, and no MMIO mapping, timer or IRQ handler remains.
+Read the inherited MAC through the already-qualified mapped BAR; no
+legacy SPM MAC read or offload activation. Query the documented bus
+reset interface (version 1), release any returned reference immediately,
+and do not call DeviceReset. This tests NDIS code 0 and PnP lifecycle
+without pretending actual traffic or that DMA teardown is solved.
+The next work is live glue ownership plus a supported drain or reset
+mechanism; no publication until that is qualified.
+
 ## References and gates
 - https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ndis/nf-ndis-ndismgetbusdata
 - https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/working-with-guid-device-reset-interface-standard
@@ -220,7 +253,7 @@ engine enable. Code 10 still intentional; only update Ethernet.
 The GPL-2.0 Windows driver uses documented hardware facts from the GPL-2.0
 Linux references above, with attribution. Linux has demonstrated traffic on
 its hardware, but its retained DMA model is not a Windows halt contract.
-The new M2b probe has mocked host tests; its physical observations are pending.
+M3a has mocked host tests of NDIS storage/cleanup; Windows hardware results are pending.
 Do not enable DMA until address translation, descriptor/ownership tests and
 a safe halt/removal strategy are established. M2 will model that ownership
 offline before any actual descriptor publication. MSI, offloads, PHY tuning,
