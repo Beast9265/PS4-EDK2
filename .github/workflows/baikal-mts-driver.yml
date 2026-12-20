@@ -1,0 +1,97 @@
+name: Baikal MTS Ethernet test build
+
+# Isolated development pipeline. Never touches the firmware, GPU or CKS keys.
+on:
+  push:
+    branches: [baikal-mts-ethernet]
+    paths:
+      - 'windows/ps4gbe/**'
+      - '.github/workflows/baikal-mts-driver.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ethernet:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      WDK_VER: 10.0.26100.6584
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/cache@v4
+        with:
+          path: ~/wdk
+          key: baikal-mts-wdk-${{ env.WDK_VER }}
+
+      - name: WDK / SDK
+        shell: powershell -NoProfile -ExecutionPolicy Bypass -File {0}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ProgressPreference = 'SilentlyContinue'
+          # winget's LLVM does not add itself to PATH; nor is Git's bash always on the service's PATH
+          foreach ($b in "$env:ProgramFiles\LLVM\bin", "$env:ProgramFiles\Git\bin") {
+              if (Test-Path $b) { $env:PATH = "$b;$env:PATH"; Add-Content $env:GITHUB_PATH $b }
+          }
+          $W = Join-Path $HOME 'wdk'
+          $V = '10.0.26100.0'
+          if (-not (Test-Path "$W/.ready-$env:WDK_VER")) {
+              Remove-Item $W -Recurse -Force -ErrorAction SilentlyContinue
+              foreach ($p in 'microsoft.windows.wdk.x64', 'microsoft.windows.sdk.cpp') {
+                  $zip = Join-Path $env:RUNNER_TEMP "$p.zip"
+                  Invoke-WebRequest "https://api.nuget.org/v3-flatcontainer/$p/$env:WDK_VER/$p.$env:WDK_VER.nupkg" -OutFile $zip
+                  Expand-Archive $zip -DestinationPath "$W/$p"
+                  Remove-Item $zip
+                  # the include and lib directories are named after the SDK build, not the package version
+                  foreach ($k in 'Include', 'Lib') {
+                      $d = "$W/$p/c/$k"
+                      if ((Test-Path $d) -and -not (Test-Path "$d/$V")) {
+                          $real = Get-ChildItem $d -Directory | Where-Object Name -like '10.*' | Select-Object -First 1
+                          Rename-Item $real.FullName $V
+                      }
+                  }
+              }
+              New-Item "$W/.ready-$env:WDK_VER" -ItemType File | Out-Null
+          }
+          clang-cl --version
+          if ($LASTEXITCODE -ne 0) { throw 'clang-cl is unavailable' }
+          lld-link --version
+          if ($LASTEXITCODE -ne 0) { throw 'lld-link is unavailable' }
+
+      - name: Compile Ethernet driver
+        shell: bash
+        run: |
+          set -e
+          export MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*'
+          export WDK="$(cygpath -m ~/wdk)"
+          bash windows/ps4gbe/build.sh
+
+      - name: Prepare unsigned test package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dest = 'PS4-MTS-Ethernet-Test'
+          New-Item -ItemType Directory -Path "$dest/ps4gbe", "$dest/symbols" -Force | Out-Null
+          Copy-Item windows/ps4gbe/out/ps4gbe.sys, windows/ps4gbe/ps4gbe.inf, windows/ps4gbe/install.ps1, windows/ps4gbe/install.cmd "$dest/ps4gbe/"
+          Copy-Item windows/ps4gbe/out/ps4gbe.pdb "$dest/symbols/"
+          @(
+            "Commit: $env:GITHUB_SHA"
+            "Run: $env:GITHUB_RUN_ID"
+            "WDK/SDK: $env:WDK_VER"
+            "Configuration: release"
+            "Unsigned development artifact. Use the PS4 project's existing local test-signing installer on a dedicated test-mode Windows installation."
+            "Not a CKS package. Do not install on a working CKS installation without the appropriate signing process."
+          ) | Set-Content "$dest/build-info.txt"
+          Get-FileHash "$dest/ps4gbe/ps4gbe.sys", "$dest/ps4gbe/ps4gbe.inf" -Algorithm SHA256 |
+            Format-List | Out-String | Add-Content "$dest/build-info.txt"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PS4-MTS-Ethernet-Test-${{ github.sha }}
+          path: PS4-MTS-Ethernet-Test/
+          if-no-files-found: error
+          retention-days: 14
