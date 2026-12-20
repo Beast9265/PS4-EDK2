@@ -123,3 +123,46 @@ static int LiveReceive(LIVE_RING *l,UCHAR *copy,ULONG *length)
     return result;
 }
 
+
+
+/* Read-only stopped generation evidence, usable by the portable test. */
+static void LiveStopSnapshot(PUCHAR m,ULONG *v)
+{
+    v[0]=TxRead(m,0x34); v[1]=TxRead(m,0x38);
+    v[2]=TxRead(m,0x3c); v[3]=TxRead(m,0x40);
+    v[4]=TxRead(m,0x44); v[5]=TxRead(m,0x48); v[6]=TxRead(m,0x54);
+}
+static int LiveStopValid(const LIVE_RING *l,const ULONG *v)
+{
+    return !v[0]&&!v[1]&&v[6]==TX_MASK&&v[4]==l->Tx.RingBus&&
+        v[5]==l->Rx.RingBus&&v[2]>=v[4]&&v[2]-v[4]<TX_SLOTS*16U&&
+        !(v[2]&15U)&&v[3]>=v[5]&&v[3]-v[5]<TX_SLOTS*16U&&!(v[3]&15U);
+}
+static int LiveRawGuard(const RX_LAYOUT *l, UCHAR *raw)
+{
+    /* Offsets are from the immutable, planned common-buffer layout. */
+    if(!raw) return 0;
+    ULONGLONG offset=(ULONGLONG)((UCHAR *)l->Ring-raw);
+    if(offset>RX_RAW_BYTES-TX_RING_BYTES-RX_POOL_BYTES||
+       l->Pool!=(UCHAR *)l->Ring+TX_RING_BYTES) return 0;
+    for(ULONG j=0;j<(ULONG)offset;++j) if(raw[j]!=0xa5) return 0;
+    for(ULONG j=(ULONG)offset+TX_RING_BYTES+RX_POOL_BYTES;j<RX_RAW_BYTES;++j)
+        if(raw[j]!=0xa5) return 0;
+    return 1;
+}
+static void LiveStopGuards(LIVE_RING *l,UCHAR *raw,ULONG *v)
+{
+    ULONG owned;
+    v[1]=0;
+    for(ULONG j=0;j<TX_SLOTS;++j) {
+        volatile TX_DESC *d=&l->Tx.Ring[j];
+        if(d->Word[0]==(TX_COWN|(j==TX_SLOTS-1U?TX_EOR:0))&&
+           !d->Word[1]&&d->Word[2]==TX_SENTINEL&&!d->Word[3]&&
+           !l->TxLength[j]&&!l->TxStarted[j]) ++v[1];
+    }
+    ULONG rx=RxCheckGuards(&l->Rx,&v[2],&v[3],&owned);
+    for(ULONG j=TX_SLOTS*16U;j<TX_RING_BYTES;++j)
+        if(((volatile UCHAR *)l->Tx.Ring)[j]) v[3]=0;
+    v[4]=raw&&LiveRawGuard(&l->Tx,raw)&&LiveRawGuard(&l->Rx,raw+RX_RAW_BYTES);
+    v[0]=!LiveLedgerValid(l)||l->TxCount||v[1]!=TX_SLOTS||rx||!v[3]||!v[4]||!v[5];
+}
