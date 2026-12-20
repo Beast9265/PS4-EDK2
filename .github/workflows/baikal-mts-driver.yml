@@ -24,6 +24,7 @@ jobs:
         run: |
           python3 windows/ps4gbe/tests/test_mts_probe.py
           python3 windows/ps4gbe/tests/test_mts_glue.py
+          python3 windows/ps4gbe/tests/test_mts_txprobe.py
           python3 windows/ps4gbe/tests/check_driver_pe.py --self-test
 
   ethernet:
@@ -92,11 +93,12 @@ jobs:
           export WDK="$(cygpath -m ~/wdk)"
           bash windows/ps4gbe/build.sh
           bash windows/ps4gbe/glue/build.sh
+          bash windows/ps4gbe/txprobe/build.sh
 
-      - name: Validate both kernel PE images before packaging
+      - name: Validate all kernel PE images before packaging
         shell: pwsh
         run: |
-          python windows/ps4gbe/tests/check_driver_pe.py windows/ps4gbe/out/ps4gbe.sys windows/ps4gbe/glue/out/ps4mtsglue.sys
+          python windows/ps4gbe/tests/check_driver_pe.py windows/ps4gbe/out/ps4gbe.sys windows/ps4gbe/glue/out/ps4mtsglue.sys windows/ps4gbe/txprobe/out/ps4mtstxprobe.sys
           if ($LASTEXITCODE -ne 0) { throw 'Unsafe kernel PE image' }
 
       - name: Prepare unsigned test package
@@ -104,11 +106,13 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $dest = 'PS4-MTS-Ethernet-Test'
-          New-Item -ItemType Directory -Path "$dest/ps4gbe", "$dest/ps4mtsglue", "$dest/symbols" -Force | Out-Null
+          New-Item -ItemType Directory -Path "$dest/ps4gbe", "$dest/ps4mtsglue", "$dest/ps4mtstxprobe", "$dest/symbols" -Force | Out-Null
           Copy-Item windows/ps4gbe/out/ps4gbe.sys, windows/ps4gbe/ps4gbe.inf, windows/ps4gbe/install.ps1, windows/ps4gbe/install.cmd "$dest/ps4gbe/"
           Copy-Item windows/ps4gbe/out/ps4gbe.pdb "$dest/symbols/"
           Copy-Item windows/ps4gbe/glue/out/ps4mtsglue.sys, windows/ps4gbe/glue/ps4mtsglue.inf, windows/ps4gbe/glue/install.ps1, windows/ps4gbe/glue/install.cmd "$dest/ps4mtsglue/"
           Copy-Item windows/ps4gbe/glue/out/ps4mtsglue.pdb "$dest/symbols/"
+          Copy-Item windows/ps4gbe/txprobe/out/ps4mtstxprobe.sys, windows/ps4gbe/txprobe/ps4mtstxprobe.inf, windows/ps4gbe/txprobe/install.ps1, windows/ps4gbe/txprobe/install.cmd "$dest/ps4mtstxprobe/"
+          Copy-Item windows/ps4gbe/txprobe/out/ps4mtstxprobe.pdb "$dest/symbols/"
           Copy-Item windows/ps4gbe/Collect-MtsProbe.ps1, windows/ps4gbe/MTS-DEVELOPMENT.md "$dest/"
           @(
             "Commit: $env:GITHUB_SHA"
@@ -118,7 +122,7 @@ jobs:
             "Unsigned development artifact. Use the PS4 project's existing local test-signing installer on a dedicated test-mode Windows installation."
             "Not a CKS package. Do not install on a working CKS installation without the appropriate signing process."
           ) | Set-Content "$dest/build-info.txt"
-          Get-FileHash "$dest/ps4gbe/ps4gbe.sys", "$dest/ps4gbe/ps4gbe.inf", "$dest/ps4mtsglue/ps4mtsglue.sys", "$dest/ps4mtsglue/ps4mtsglue.inf" -Algorithm SHA256 |
+          Get-FileHash "$dest/ps4gbe/ps4gbe.sys", "$dest/ps4gbe/ps4gbe.inf", "$dest/ps4mtsglue/ps4mtsglue.sys", "$dest/ps4mtsglue/ps4mtsglue.inf", "$dest/ps4mtstxprobe/ps4mtstxprobe.sys", "$dest/ps4mtstxprobe/ps4mtstxprobe.inf" -Algorithm SHA256 |
             Format-List | Out-String | Add-Content "$dest/build-info.txt"
 
       - uses: actions/upload-artifact@v4
