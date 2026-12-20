@@ -3,7 +3,7 @@
  * Derived from the validated PS4 MTS NDIS and glue code; hardware sequence
  * per GPL-2.0 Linux MTS2 (meerzulee/linux-psx) and register documentation
  * (Gcsman110/ps4-mts-linux-driver). NOT a production network driver.
- * Mutually exclusive TX/RX modes, no user IOCTL, no PCI writes or arbitrary TX frames.
+ * Mutually exclusive TX/RX/NDIS modes, no user IOCTL or PCI writes.
  */
 #include <ntddk.h>
 #include "../mts_glue_interface.h"
@@ -16,9 +16,14 @@
 #define TX_MARKER 0x4d545330UL
 #define TX_TAG 'xTmP'
 #define TX_ID 0x90d8104dUL
+struct _MTS_LIVE_OWNER;
 typedef struct _TX_EXTENSION {
     PDEVICE_OBJECT Pdo, Lower;
     IO_REMOVE_LOCK RemoveLock;
+    KSPIN_LOCK LiveLock;
+    UNICODE_STRING LiveLink;
+    BOOLEAN InterfaceEnabled, ShutdownRegistered;
+    struct _MTS_LIVE_OWNER *Live;
 } TX_EXTENSION;
 typedef struct _TX_MEMORY {
     PDMA_ADAPTER Adapter;
@@ -117,7 +122,7 @@ static NTSTATUS TxConsumeArm(ULONG *mode)
     if (NT_SUCCESS(status) && val.Info.Type == REG_DWORD && val.Info.DataLength == sizeof(ULONG)) {
         ULONG value;
         RtlCopyMemory(&value, val.Info.Data, sizeof(value));
-        if (value == 1 || value == 2) {
+        if (value == 1 || value == 2 || value == 3) {
             /* Arm-TxOnce.ps1 creates LiveArm as a volatile key. Consume
              * the arm before any BAR or DMA operation; cold reboot also
              * removes it even if the driver never got here. */
@@ -817,6 +822,9 @@ out:
     }
 }
 
+
+#include "live_owner.h"
+
 static void TxProbe(PDEVICE_OBJECT fdo, PIO_STACK_LOCATION sp)
 {
     TX_EXTENSION *e=fdo->DeviceExtension;
@@ -831,6 +839,7 @@ static void TxProbe(PDEVICE_OBJECT fdo, PIO_STACK_LOCATION sp)
     TX_LAYOUT l={0};
     DEVICE_DESCRIPTION desc={0};
 
+    if (NT_SUCCESS(armStatus) && mode==3) { LiveProbe(fdo,sp); return; }
     if (NT_SUCCESS(armStatus) && mode==2) { RxProbe(fdo,sp,armStatus); return; }
     if (!NT_SUCCESS(armStatus) || mode!=1) goto out;
     state=1;
@@ -984,6 +993,8 @@ static NTSTATUS TxDispatch(PDEVICE_OBJECT fdo, PIRP irp)
             irp->IoStatus.Status=STATUS_SUCCESS;
             break;
         case IRP_MN_REMOVE_DEVICE:
+            LiveRemove(fdo);
+            RtlFreeUnicodeString(&e->LiveLink);
             irp->IoStatus.Status=STATUS_SUCCESS;
             IoSkipCurrentIrpStackLocation(irp);
             status=IoCallDriver(e->Lower,irp);
@@ -992,7 +1003,13 @@ static NTSTATUS TxDispatch(PDEVICE_OBJECT fdo, PIRP irp)
             IoDeleteDevice(fdo);
             return status;
         case IRP_MN_STOP_DEVICE:
+            LiveInvalidate(fdo,7,TRUE);
+            irp->IoStatus.Status=STATUS_SUCCESS;
+            break;
         case IRP_MN_SURPRISE_REMOVAL:
+            LiveInvalidate(fdo,8,FALSE);
+            irp->IoStatus.Status=STATUS_SUCCESS;
+            break;
         case IRP_MN_CANCEL_STOP_DEVICE:
         case IRP_MN_CANCEL_REMOVE_DEVICE:
             irp->IoStatus.Status=STATUS_SUCCESS;
@@ -1001,10 +1018,34 @@ static NTSTATUS TxDispatch(PDEVICE_OBJECT fdo, PIRP irp)
         }
         return TxForwardLocked(e,irp,FALSE);
     }
-    if (sp->MajorFunction==IRP_MJ_POWER) return TxForwardLocked(e,irp,TRUE);
+    if (sp->MajorFunction==IRP_MJ_POWER) {
+        if(sp->MinorFunction==IRP_MN_SET_POWER &&
+           ((sp->Parameters.Power.Type==DevicePowerState && sp->Parameters.Power.State.DeviceState!=PowerDeviceD0)||
+            (sp->Parameters.Power.Type==SystemPowerState && sp->Parameters.Power.State.SystemState!=PowerSystemWorking)))
+            LiveInvalidate(fdo,10,TRUE);
+        return TxForwardLocked(e,irp,TRUE);
+    }
+    if (sp->MajorFunction==IRP_MJ_SHUTDOWN) {
+        LiveInvalidate(fdo,11,TRUE);
+        status=STATUS_SUCCESS;
+    } else if(sp->MajorFunction==IRP_MJ_CREATE) {
+        KIRQL old;
+        KeAcquireSpinLock(&e->LiveLock,&old);
+        status=irp->RequestorMode==KernelMode && e->Live && e->Live->Active ?
+            STATUS_SUCCESS:STATUS_ACCESS_DENIED;
+        KeReleaseSpinLock(&e->LiveLock,old);
+    } else if(sp->MajorFunction==IRP_MJ_CLOSE||sp->MajorFunction==IRP_MJ_CLEANUP) status=STATUS_SUCCESS;
+    else if(sp->MajorFunction==IRP_MJ_INTERNAL_DEVICE_CONTROL) {
+        ULONG_PTR bytes=0;
+        status=LiveRequest(fdo,irp,sp,&bytes);
+        irp->IoStatus.Status=status; irp->IoStatus.Information=bytes;
+        IoReleaseRemoveLock(&e->RemoveLock,irp);
+        IoCompleteRequest(irp,IO_NO_INCREMENT);
+        return status;
+    } else if(sp->MajorFunction!=IRP_MJ_SYSTEM_CONTROL) status=STATUS_INVALID_DEVICE_REQUEST;
     if (sp->MajorFunction==IRP_MJ_SYSTEM_CONTROL) return TxForwardLocked(e,irp,FALSE);
     IoReleaseRemoveLock(&e->RemoveLock,irp);
-    return TxComplete(irp,STATUS_INVALID_DEVICE_REQUEST);
+    return TxComplete(irp,status);
 }
 
 static NTSTATUS TxAddDevice(PDRIVER_OBJECT driver,PDEVICE_OBJECT pdo)
@@ -1019,6 +1060,9 @@ static NTSTATUS TxAddDevice(PDRIVER_OBJECT driver,PDEVICE_OBJECT pdo)
     IoInitializeRemoveLock(&e->RemoveLock,TX_TAG,0,0);
     status=IoAttachDeviceToDeviceStackSafe(fdo,pdo,&e->Lower);
     if (!NT_SUCCESS(status)) { IoDeleteDevice(fdo); return status; }
+    KeInitializeSpinLock(&e->LiveLock);
+    status=IoRegisterDeviceInterface(pdo,&MtsNetInterfaceGuid,NULL,&e->LiveLink);
+    if (!NT_SUCCESS(status)) { IoDetachDevice(e->Lower); IoDeleteDevice(fdo); return status; }
     fdo->Flags|=e->Lower->Flags&(DO_BUFFERED_IO|DO_DIRECT_IO|DO_POWER_PAGABLE);
     fdo->Flags&=~DO_DEVICE_INITIALIZING;
     return STATUS_SUCCESS;
@@ -1040,3 +1084,4 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT driver,PUNICODE_STRING registryPath)
     driver->DriverUnload=TxUnload;
     return STATUS_SUCCESS;
 }
+
