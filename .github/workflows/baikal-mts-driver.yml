@@ -44,7 +44,12 @@ jobs:
 
       - name: Test diagnostics decoder in Windows PowerShell 5.1
         shell: powershell
-        run: ./windows/ps4gbe/Collect-MtsProbe.ps1 -SelfTest
+        run: |
+          ./windows/ps4gbe/Collect-MtsProbe.ps1 -SelfTest
+          $tokens = $null
+          $parseErrors = $null
+          [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path ./windows/ps4gbe/txprobe/Arm-TxOnce.ps1).Path,[ref]$tokens,[ref]$parseErrors) | Out-Null
+          if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
 
       - uses: actions/cache@v4
         with:
@@ -111,7 +116,7 @@ jobs:
           Copy-Item windows/ps4gbe/out/ps4gbe.pdb "$dest/symbols/"
           Copy-Item windows/ps4gbe/glue/out/ps4mtsglue.sys, windows/ps4gbe/glue/ps4mtsglue.inf, windows/ps4gbe/glue/install.ps1, windows/ps4gbe/glue/install.cmd "$dest/ps4mtsglue/"
           Copy-Item windows/ps4gbe/glue/out/ps4mtsglue.pdb "$dest/symbols/"
-          Copy-Item windows/ps4gbe/txprobe/out/ps4mtstxprobe.sys, windows/ps4gbe/txprobe/ps4mtstxprobe.inf, windows/ps4gbe/txprobe/install.ps1, windows/ps4gbe/txprobe/install.cmd "$dest/ps4mtstxprobe/"
+          Copy-Item windows/ps4gbe/txprobe/out/ps4mtstxprobe.sys, windows/ps4gbe/txprobe/ps4mtstxprobe.inf, windows/ps4gbe/txprobe/install.ps1, windows/ps4gbe/txprobe/install.cmd, windows/ps4gbe/txprobe/Arm-TxOnce.ps1 "$dest/ps4mtstxprobe/"
           Copy-Item windows/ps4gbe/txprobe/out/ps4mtstxprobe.pdb "$dest/symbols/"
           Copy-Item windows/ps4gbe/Collect-MtsProbe.ps1, windows/ps4gbe/MTS-DEVELOPMENT.md "$dest/"
           @(
