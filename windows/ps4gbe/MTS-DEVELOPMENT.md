@@ -1,5 +1,5 @@
-# Baikal MTS: observation build (Ethernet 1.0.0.7, glue 1.0.0.1, M2a DMA qualification)
-These are still diagnostic probes, not a working network adapter. Ethernet 1.0.0.7 reads the PHY and may issue one exact volatile MMD30:0147 zero write
+# Baikal MTS: observation build (Ethernet 1.0.0.8, glue 1.0.0.1, M2b descriptor qualification)
+These are still diagnostic probes, not a working network adapter. Ethernet 1.0.0.8 reads the PHY and may issue one exact volatile MMD30:0147 zero write
 if the observed value is 0x0010 and all hardware checks pass. The glue remains read-only.
 **Code 10 is expected.** Use a dedicated test-mode Windows installation or
 the existing authorized CKS signing process; this branch does not change signing policy.
@@ -11,7 +11,7 @@ the existing authorized CKS signing process; this branch does not change signing
    Verify that the system stays responsive and read its PnP status before
    installing the Ethernet package via `ps4gbe/install.cmd`. (The glue is
    a newly implemented system function driver, so keep a recovery path.)
-   Confirm Ethernet DriverVer 1.0.0.7 and connect the cable.
+   Confirm Ethernet DriverVer 1.0.0.8 and connect the cable. If glue 1.0.0.1 already starts, leave it installed.
 3. Wait a few seconds, run PowerShell as administrator in the extracted
    artifact directory, and run:
    `powershell -NoProfile -ExecutionPolicy Bypass -File .\Collect-MtsProbe.ps1`
@@ -69,6 +69,17 @@ stages 1–4 retain their formats. 1.0.0.2 adds:
   5 invalid 32-bit range, 6 aligned range does not fit, 7 overlap,
   8 inherited ring overlap, 9 hardware state changed. All allocations
   are released even on refusal, using the original NDIS parameters.
+- 21 (Ethernet 1.0.0.8): descriptor verification result, TX/RX verified
+  slot counts, zero/padding bytes checked and aligned TX ring/RX ring/RX
+  pool logical addresses. Expected 0, 256, 256, 0xc6000. Reason 10 =
+  unpublished descriptor or zero-fill mismatch.
+- 22: read-only standard PCI capability chain result, count, PCIe offset,
+  capability header, Device Capabilities, Device Control/Status, IRQ
+  flags (MSI present/enabled bits 0/1, MSI-X present/enabled bits 2/3).
+  Reason 0 = successful PCIe inventory; 1 no list, 2 read failure,
+  3 non-type-0 header, 4 malformed/cyclic list, 5 no PCIe capability.
+  FLR advertisement and pending-transactions sample are not a shutdown
+  guarantee.
 Registers are sampled individually; this is not an atomic snapshot.
 The single qualified PHY restore is the only PHY-data modification.
 No MAC control, PCI or glue writes, DMA publication, IRQ registration,
@@ -174,7 +185,34 @@ alone does not prove DMA translation on actual silicon or safe teardown.
 The next prerequisite for actual DMA is a live glue-owner contract,
 descriptor initialization/model tests, and a Windows-safe drain strategy.
 
+## Hardware result: Ethernet 1.0.0.7, M2a (CUH-2002B)
+2026-12-20 17:09 AEDT: stages 18/19/20 all reason zero; registration
+status zero, SG list size 0x1c0, DMA alignment 1, allocated/freed 4/4,
+raw total 0xd2000. All four NIC logical addresses were below 4 GiB
+with upper dwords zero and ring alignment satisfied. Original TX/RX
+bases 0x10000000/0x10004000 and both zero controls remained unchanged.
+PHY BMSR twice 0x796d, MAC04 0xb19; glue 1.0.0.1 still started.
+This establishes actual NDIS common-buffer allocation capability,
+not that the NIC can safely fetch the buffers.
+
+## M2b: descriptor preparation and PCIe teardown evidence
+Initialize all four qualified CPU-accessible aligned extents only after
+all four allocations pass. On little-endian AMD64, descriptor layout is
+16 bytes (four DWORDs); TX idle COWN and last-slot EOR, word 2 sentinel
+0xffff0000; RX length 0x600 plus last-slot EOR, word 1 = RX slot's NIC
+logical address, remaining words zero. Read back all 512 descriptors
+and every byte of unused ring padding and zero-filled packet pools.
+The probe never publishes descriptors; the buffers are freed normally.
+The independent read-only PCI standard capability walker is bounded,
+validates aligned offsets and cycles, and reports PCIe FLR advertisement,
+transaction pending and MSI/MSI-X enable state. Do not initiate reset
+or manipulate bus-owned header/capability fields. Next investigate the
+Windows device-reset interface and live glue owner contract before any
+engine enable. Code 10 still intentional; only update Ethernet.
+
 ## References and gates
+- https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ndis/nf-ndis-ndismgetbusdata
+- https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/working-with-guid-device-reset-interface-standard
 - https://github.com/meerzulee/linux-psx/blob/HEAD/docs/ETHERNET.md
 - https://github.com/meerzulee/linux-psx/blob/HEAD/platforms/ps4/patches/6.18-baikal-mts2/0700-network-mts/0001-net-ps4-add-continuous-polled-baikal-mts.patch
 - https://github.com/Gcsman110/ps4-mts-linux-driver/blob/HEAD/docs/baikal-gbe-register-map.md
@@ -182,7 +220,7 @@ descriptor initialization/model tests, and a Windows-safe drain strategy.
 The GPL-2.0 Windows driver uses documented hardware facts from the GPL-2.0
 Linux references above, with attribution. Linux has demonstrated traffic on
 its hardware, but its retained DMA model is not a Windows halt contract.
-The new MTS probe has mocked host tests; the physical observations are pending.
+The new M2b probe has mocked host tests; its physical observations are pending.
 Do not enable DMA until address translation, descriptor/ownership tests and
 a safe halt/removal strategy are established. M2 will model that ownership
 offline before any actual descriptor publication. MSI, offloads, PHY tuning,
