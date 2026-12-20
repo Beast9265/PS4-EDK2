@@ -1,3 +1,74 @@
+# Baikal MTS: M6 receive-only live diagnostic (1.0.0.14)
+
+M5 **passed on hardware** on CUH-2002B, 2026-12-21 01:28 AEDT. The peer
+captured a broadcast Ethernet frame of EtherType 0x88b5 with the exact
+PS4-MTS-TX-01 payload on wlan0. Stage 34 completed in one poll with
+word0 0xb000003c, TX cursor at ring+16. Stage 35 observed both stopped,
+pending 0, stable 8, retained 1. Stage 36 confirmed 255 idle TX slots,
+intact frame and raw allocation guards. No IVRS was listed. This is
+proof of wire TX, not a general DMA teardown guarantee.
+
+M6 retains the exact proven TX mode and adds mutually exclusive RX mode
+to the same WDM System-class test driver. NDIS 1.0.0.11 and glue 1.0.0.2
+remain unchanged. It is still not an interface visible to ipconfig.
+The boot-volatile arm value 2 selects RX, 1 selects TX. Only one
+publication per boot, even across normal PnP restart requests.
+
+## RX hardware test
+1. After M5, **fully shut down and power off before installing M6**.
+   Keep recovery media, previous package and disposable/test Windows.
+2. Install M6 ps4mtstxprobe (same service, version 1.0.0.14); leave glue
+   1.0.0.2 started. If the inherited link is down after cold boot, M6 reuses the qualified
+   M1 PHY sequence and may clear only the known 0x0010 residue. If it
+   fails (stage 43), return the report instead of rearming. Do not
+   force PnP changes after publication.
+3. On the peer network start sending one known broadcast experimental
+   EtherType 0x88b6 frame every 200 ms for 45 seconds. Source MAC must
+   be the genuine unicast peer MAC; payload PS4-MTS-RX-01, frame 60
+   bytes. Use an isolated test LAN or direct link. No real IP data.
+4. On the PS4 run
+   `powershell -NoProfile -ExecutionPolicy Bypass -File .\ps4mtstxprobe\Arm-RxOnce.ps1`
+   while sender is active. This checks the diagnostic version and glue,
+   sets a volatile one-shot mode, then restarts only the test device.
+5. Collect `mts-probe.txt` from the new artifact root using the normal
+   Collect-MtsProbe.ps1 command. Fully shut down before any restart,
+   disable, uninstall, or further experiment. No sleep/hibernate.
+
+## RX sequence and diagnostics
+- A separate 0x68000 HAL common buffer for the real Ethernet PDO;
+  includes 16 KiB aligned ring and 256 contiguous 1536-byte receive
+  buffers. Validate 32-bit and non-overlap with inherited rings.
+- Preserve inherited TX address and engine; mask then rebase RX only.
+  Prepare 256 descriptors CPU-owned; release ownership in the validated
+  allocation before RX START and one resume. Never recycle descriptors,
+  bounded 1000 polls; finish on marker, ring full, unexpected state or
+  timeout. Validate returned descriptor address against CPU slot index,
+  COWN, FS/LS, length and CRC/oversize/VLAN flags before reading bytes.
+  The marker must be broadcast EtherType 0x88b6 from a unicast sender.
+- Stop RX immediately after outcome; stop TX only if unexpectedly
+  active. Sample both idle controls, stable pointers and PCIe pending.
+  Verify all 256 descriptor buffer addresses, ring padding and raw
+  allocation guards. Retain the DMA buffer, adapter and PDO reference
+  until boot ends, even on observed stop. Never restore firmware
+  addresses, enable/unmask IRQ or free once published. Forced teardown
+  and memory corruption remain possible on this experimental platform.
+- Stage 43 (only when cold boot link initially down): PHY restore reason,
+  ID2/ID3, page, BMCR, MMD before/after. Whitelisted MDIO only; no
+  writes unless exact ID/page/control/residue qualified.
+- Stage 38 qualified prepublication: ring/pool addresses, size, PCI
+  Command, link, gate. Stage 39 reason: 0 marker matched; 1 precondition,
+  2 mask, 3 rebase, 4 start, 5 layout, 6 unexpected descriptor address,
+  7 timeout, 8 ring full. Seen, Good, Dropped, Matched and match length.
+- Stage 40 stop/pending/stable/retain; stage 41 addresses count (256
+  expected), ring padding, CPU-owned count, raw guard, matched word0.
+  Stage 42 reached state follows TX stage 33 meanings, with 9 live attempt.
+- Only host mocks and WDK build qualify the new RX code so far. Once
+  RX is verified on wire, build the NDIS send/receive connection with
+  explicit DMA lifetime safeguards rather than claiming retail-grade PnP
+  teardown from a single observed stop.
+
+---
+
 # Baikal MTS: M5 experimental TX-only probe (1.0.0.13)
 The known-good NDIS Ethernet 1.0.0.11 and glue 1.0.0.2 remain unchanged.
 M5 adds a separate System-class WDM diagnostic driver bound to the same
