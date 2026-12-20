@@ -1,3 +1,104 @@
+# Baikal MTS: M5 experimental TX-only probe (1.0.0.12)
+The known-good NDIS Ethernet 1.0.0.11 and glue 1.0.0.2 remain unchanged.
+M5 adds a separate System-class WDM diagnostic driver bound to the same
+exact Ethernet PCI function. It temporarily replaces the NDIS device;
+it is **not** an operational network adapter. The first live DMA test
+requires a recoverable/disposable Windows installation. It can bugcheck
+or corrupt memory/data; back up anything important first.
+
+## M4a hardware result
+2026-12-21 01:11 AEDT, CUH-2002B: both devices Code 0. Stage 31 reason
+zero, TX cursor 0x10000f00 -> 0x10000000 -> original, RX cursor
+0x100044f0 -> 0x10004000 -> original. Stage 32 both phases eight
+samples with zero PCIe pending, 0x000b0910 unchanged. Stage 27–30 all
+passed again. DeviceGuard available properties {5} (no DMA protection),
+VBS status 0, IVRS absent from enumerated ACPI tables, both device
+remapping policy values absent. Do not assume IOMMU isolation.
+Neither FLR nor supported bus reset types were observed earlier.
+
+## M5 TX diagnostic test instructions
+1. Use a disposable/test-mode Windows installation, keep the M4a package
+   and recovery media, connect Ethernet to an isolated test network or
+   directly to another PC. Leave glue 1.0.0.2 installed and currently
+   started; the existing M4a probe qualified PHY and inherited state.
+2. Install only the new **ps4mtstxprobe** package (administrator)
+   `powershell -NoProfile -ExecutionPolicy Bypass -File .\ps4mtstxprobe\install.ps1`.
+   It starts unarmed, with no MMIO or DMA access. Confirm the service
+   of the 90d8 device is ps4mtstxprobe, not ps4gbe, and status is OK.
+3. Optional packet capture on another isolated PC: Wireshark display
+   filter `eth.type == 0x88b5`, or Linux tcpdump ether proto 0x88b5.
+   The one synthetic Ethernet broadcast frame has EtherType 0x88b5
+   and payload PS4-MTS-TX-01. No IP traffic.
+4. From administrator PowerShell, guard against the wrong driver:
+   ```powershell
+   $d = @(Get-PnpDevice -PresentOnly | Where-Object InstanceId -like 'PCI\VEN_104D&DEV_90D8&SUBSYS_90DF104D&REV_00*')
+   if ($d.Count -ne 1 -or $d[0].Status -ne 'OK') { throw 'TX diagnostic device not ready' }
+   $svc = (Get-PnpDeviceProperty -InstanceId $d[0].InstanceId -KeyName DEVPKEY_Device_Service).Data
+   if ($svc -ne 'ps4mtstxprobe') { throw 'Wrong driver; do not arm' }
+   reg.exe add 'HKLM\SYSTEM\CurrentControlSet\Services\ps4mtstxprobe\Parameters' /v RunTxOnce /t REG_DWORD /d 1 /f
+   if ($LASTEXITCODE -ne 0) { throw 'Arm failed' }
+   pnputil /restart-device "$($d[0].InstanceId)"
+   ```
+5. Collect the report from the artifact root:
+   `powershell -NoProfile -ExecutionPolicy Bypass -File .\Collect-MtsProbe.ps1 -Hours 1`.
+   If Windows crashes, reboot only to collect crash/boot report; the arm is
+   consumed before all hardware writes, but no firmware reset guarantee
+   is supplied. Do not rearm in the same boot.
+6. If publication happened (stage 34 Published=1 or stage 37 then crash),
+   **do not restart/disable/uninstall the device, sleep or hibernate**.
+   Shutdown fully with `shutdown /s /t 0`, wait for PS4 fully off, boot
+   again. The diagnostic retains DMA resources even after observed stop;
+   ordinary query stop/remove is refused while published. Forced PnP
+   removal and surprise removal cannot be prevented. Do not trust a
+   warm restart as a hardware reset.
+7. To return to NDIS only after a cold boot (unarmed), identify the
+   installed ps4mtstxprobe OEM INF from the device property, remove
+   **that package only** with `pnputil /delete-driver oemNN.inf /uninstall`,
+   then reinstall the known-good M4a ps4gbe package and collect the report.
+   If Windows refuses the class change, do not force-delete the working
+   driver; report the install log and PnP status.
+
+## M5 implementation and diagnostics
+- WDM DMA adapter obtained for the actual Ethernet PDO (not the glue
+  function); one 0x9000-byte HAL common buffer with checked low-32-bit
+  logical address, 16 KiB aligned ring and independent frame page.
+  Exact PCI identity, location, BAR raw/translated resource, link,
+  baseline, gate and BME checked without PCI config writes. No
+  publication if arm zero, invalid state, no DMA adapter or out-of-range
+  DMA address. The one-shot registry value is reset and flushed before
+  MMIO access. No user-mode IOCTL. No arbitrary data frames.
+- All 256 TX descriptors initially CPU-owned. With inherited RX
+  untouched, mask and rebase TX only; start TX and make descriptor
+  zero device-owned; single doorbell. Bounded completion poll.
+  Bounded TX stop even after partial publication/start failure. If RX
+  unexpectedly becomes active, issue stop only, never start it. Sample
+  both idle controls, pointers, mask and PCIe pending status afterwards.
+  Neither idle nor completion is proof of active-DMA drain.
+- Keep the published common buffer, DMA adapter and PDO reference
+  until boot ends even after a successful stop. Do not unmask interrupts,
+  restore firmware pointers, free buffers or attempt another transmission.
+  This intentionally violates the normal lifetime model for production
+  drivers, hence a separate diagnostic WDM driver on a disposable system.
+  No guarantee Windows can retain these resources through forced teardown.
+- Stage 33: arm status, armed flag, reached state (0 unarmed; 1 already
+  claimed; 2 PCI/BAR validation; 3 glue; 4 MMIO map; 5 baseline link;
+  6 DMA adapter; 7 DMA extent; 8 final qualification; 9 live attempt),
+  BAR status, gate status, PCI command and link.
+- Stage 37: prepublication logical addresses and context. Stage 34:
+  result (0 completion, 1 inherited precondition, 2 mask, 3 TX base/readback,
+  4 TX start, 5 live layout, 6 completion corruption, 7 timeout), published,
+  completed, polls, final TX current and descriptor words 0/2.
+- Stage 35: stop reason (0 observed stopped; 1 inaccessible; 2 mask;
+  3 TX inaccessible; 4 RX/idle check; 5 TX timeout), TX/RX controls,
+  pending count, stable sample count, mask and retained flag.
+- Stage 36: guard reason, TX words 1/3, untouched idle descriptors
+  (255 expected), frame intact, allocation guards, retained flag.
+  The hardware test is pending; host mocks validate the state machine,
+  not electrical transmission. Capture from another device to verify
+  actual wire traffic.
+
+---
+
 # Baikal MTS: inherited ring register qualification (Ethernet 1.0.0.11, glue 1.0.0.2, M4a)
 This remains a diagnostic driver. **Expect Code 0, media disconnected. No live Ethernet traffic or DMA publication.** Use the existing authorized signing workflow or a dedicated test-mode Windows installation. Do not change the working firmware, GPU package or signing configuration.
 
