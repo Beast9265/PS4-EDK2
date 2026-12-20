@@ -2691,7 +2691,7 @@ static ULONG MtsMdioReadPhase(PUCHAR mapped, ULONG command, ULONG *value,
  * may be changed, to zero; 0 is already restored. Never mask unknown bits
  * or retry a failed write. Use the native address phase again before
  * the write, as in Linux MTS2. This is volatile PHY state, not firmware. */
-static void MtsPhyRestore(NDIS_HANDLE h, PUCHAR mapped, ULONG before,
+static ULONG MtsPhyRestore(NDIS_HANDLE h, PUCHAR mapped, ULONG before,
                           ULONG priorBmsr, ULONG priorSmi)
 {
     ULONG reason = MtsPhyOk, step = 0, attempted = 0, waits = 0;
@@ -2768,9 +2768,10 @@ done:
         MTS_DIAG_MARKER, (ULONG)16, reason, step, before, after, attempted, mac, waits);
     NdisWriteErrorLogEntry(h, NDIS_ERROR_CODE_UNSUPPORTED_CONFIGURATION, 9,
         MTS_DIAG_MARKER, (ULONG)17, reason, bmsr1, bmsr2, raw, tx, rx, mac);
+    return reason;
 }
 
-static void MtsPhyProbe(NDIS_HANDLE h, PUCHAR mapped, const MTS_BASELINE *s,
+static ULONG MtsPhyProbe(NDIS_HANDLE h, PUCHAR mapped, const MTS_BASELINE *s,
                         ULONGLONG barAddress, ULONG pciCommand, ULONG pciClass,
                         ULONG clock, ULONG smi)
 {
@@ -2829,7 +2830,173 @@ done:
     NdisWriteErrorLogEntry(h, NDIS_ERROR_CODE_UNSUPPORTED_CONFIGURATION, 9,
         MTS_DIAG_MARKER, (ULONG)15, reason, step, mmd, bmsr1, bmsr2, macAfter, raw);
     if (reason == MtsPhyOk)
-        MtsPhyRestore(h, mapped, mmd, bmsr2, raw);
+        return MtsPhyRestore(h, mapped, mmd, bmsr2, raw);
+    return reason;
+}
+
+/* M2a: NDIS common-buffer allocation qualification. Sizes follow the
+ * current Linux MTS2 contract (256 slots of 16 bytes in 16 KiB-aligned
+ * ring extents; 256 x 0x600 byte contiguous packet pools).
+ * The returned address is the NIC logical address, NOT MmGetPhysicalAddress.
+ * Never publish, initialize, or retain these test buffers; freeing them
+ * is safe because no DMA address is written into any hardware register.
+ * The extra alignment room is part of the original allocation and is
+ * always freed using the original virtual/logical address and length. */
+#define MTS_DMA_RING_BYTES 0x4000U
+#define MTS_DMA_POOL_BYTES 0x60000U
+#define MTS_DMA_BUFFER_BYTES 0x600U
+#define MTS_DMA_EXTENTS 4U
+
+typedef struct _MTS_DMA_EXTENT {
+    PVOID Cpu;
+    NDIS_PHYSICAL_ADDRESS Raw;
+    ULONG RawLength, UsableLength, Alignment;
+    ULONGLONG Logical;
+} MTS_DMA_EXTENT;
+
+enum mts_dma_result {
+    MtsDmaOk = 0, MtsDmaPrecondition = 1, MtsDmaRegisterFailed = 2,
+    MtsDmaBadAlignment = 3, MtsDmaAllocFailed = 4, MtsDmaRange = 5,
+    MtsDmaFit = 6, MtsDmaOverlap = 7, MtsDmaInheritedOverlap = 8,
+    MtsDmaStateChanged = 9
+};
+
+static int MtsDmaRangeValid(ULONGLONG base, ULONG length)
+{
+    return base != 0 && length != 0 && base <= 0xffffffffULL &&
+           (ULONGLONG)(length - 1U) <= 0xffffffffULL - base;
+}
+
+/* Call only on validated nonempty extents. */
+static int MtsDmaOverlapRange(ULONGLONG a, ULONG aLength, ULONGLONG b, ULONG bLength)
+{
+    return a <= b + bLength - 1U && b <= a + aLength - 1U;
+}
+
+static ULONG MtsDmaPlan(MTS_DMA_EXTENT *m, const MTS_DMA_EXTENT *previous,
+                        ULONG count, ULONG inheritedTx, ULONG inheritedRx, ULONG cpuAlignment)
+{
+    ULONGLONG raw = (ULONGLONG)m->Raw.QuadPart, aligned, offset;
+    m->Logical = 0;
+    if (!m->Cpu)
+        return MtsDmaAllocFailed;
+    if (!MtsDmaRangeValid(raw, m->RawLength))
+        return MtsDmaRange;
+    if (!m->Alignment || (m->Alignment & (m->Alignment - 1U)) ||
+        !cpuAlignment || (cpuAlignment & (cpuAlignment - 1U)))
+        return MtsDmaBadAlignment;
+    aligned = (raw + m->Alignment - 1U) & ~((ULONGLONG)m->Alignment - 1U);
+    offset = aligned - raw;
+    if (!MtsDmaRangeValid(aligned, m->UsableLength) || offset > m->RawLength ||
+        m->UsableLength > m->RawLength - offset)
+        return MtsDmaFit;
+    if (((ULONG_PTR)m->Cpu + (ULONG_PTR)offset) & (cpuAlignment - 1U))
+        return MtsDmaBadAlignment;
+    if (MtsDmaOverlapRange(raw, m->RawLength, inheritedTx, MTS_DMA_RING_BYTES) ||
+        MtsDmaOverlapRange(raw, m->RawLength, inheritedRx, MTS_DMA_RING_BYTES))
+        return MtsDmaInheritedOverlap;
+    for (ULONG i = 0; i < count; ++i)
+        if (MtsDmaOverlapRange(raw, m->RawLength,
+                               (ULONGLONG)previous[i].Raw.QuadPart, previous[i].RawLength))
+            return MtsDmaOverlap;
+    m->Logical = aligned;
+    return MtsDmaOk;
+}
+
+/* Required callback for SG registration; no NBL/SG operation is ever
+ * submitted by this probe. NDIS cannot invoke it for any requested work. */
+static MINIPORT_PROCESS_SG_LIST MtsDmaProbeSgComplete;
+static VOID MtsDmaProbeSgComplete(PDEVICE_OBJECT device, PVOID reserved,
+                                PSCATTER_GATHER_LIST list, PVOID context)
+{
+    UNREFERENCED_PARAMETER(device);
+    UNREFERENCED_PARAMETER(reserved);
+    UNREFERENCED_PARAMETER(list);
+    UNREFERENCED_PARAMETER(context);
+}
+
+static void MtsDmaProbe(NDIS_HANDLE h, PUCHAR mapped, ULONG phyResult,
+                        ULONG txBase, ULONG rxBase)
+{
+    MTS_DMA_EXTENT m[MTS_DMA_EXTENTS] = {0};
+    NDIS_SG_DMA_DESCRIPTION desc = {0};
+    NDIS_HANDLE dma = NULL;
+    NDIS_STATUS status = NDIS_STATUS_NOT_SUPPORTED;
+    ULONG reason = MtsDmaPrecondition, alignment = 0, allocated = 0, freed = 0;
+    ULONG total = 0, txCtrl, rxCtrl, txAfter, rxAfter;
+
+    /* Test only the measured idle hardware layout and a successful PHY
+     * restore/qualification. The inherited rings are NEVER accessed. */
+    if (phyResult != MtsPhyOk || KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        txBase != 0x10000000U || rxBase != 0x10004000U ||
+        MtsRead32(mapped, MtsTxBase) != txBase ||
+        MtsRead32(mapped, MtsRxBase) != rxBase ||
+        MtsRead32(mapped, MtsTxControl) || MtsRead32(mapped, MtsRxControl) ||
+        MtsRead32(mapped, MtsIrqMask) != 0x1018U)
+        goto done;
+
+    desc.Header.Type = NDIS_OBJECT_TYPE_SG_DMA_DESCRIPTION;
+    desc.Header.Revision = NDIS_SG_DMA_DESCRIPTION_REVISION_1;
+    desc.Header.Size = NDIS_SIZEOF_SG_DMA_DESCRIPTION_REVISION_1;
+    desc.Flags = 0; /* 32-bit DMA only. No 64-bit flag. */
+    desc.MaximumPhysicalMapping = MTS_DMA_BUFFER_BYTES;
+    desc.ProcessSGListHandler = MtsDmaProbeSgComplete;
+    /* No async allocation is requested, hence no completion callback. */
+    status = NdisMRegisterScatterGatherDma(h, &desc, &dma);
+    if (status != NDIS_STATUS_SUCCESS || !dma) {
+        reason = MtsDmaRegisterFailed;
+        dma = NULL;
+        goto done;
+    }
+    alignment = NdisMGetDmaAlignment(h);
+    if (!alignment || (alignment & (alignment - 1U)) ||
+        MTS_DMA_BUFFER_BYTES % alignment) {
+        reason = MtsDmaBadAlignment;
+        goto done;
+    }
+    reason = MtsDmaOk;
+    for (ULONG i = 0; i < MTS_DMA_EXTENTS; ++i) {
+        MTS_DMA_EXTENT *e = &m[i];
+        e->Alignment = i < 2 ? MTS_DMA_RING_BYTES : 0x1000U;
+        e->UsableLength = i < 2 ? MTS_DMA_RING_BYTES : MTS_DMA_POOL_BYTES;
+        e->RawLength = e->UsableLength + e->Alignment;
+        NdisMAllocateSharedMemory(h, e->RawLength, TRUE, &e->Cpu, &e->Raw);
+        if (e->Cpu) {
+            ++allocated;
+            total += e->RawLength;
+        }
+        reason = MtsDmaPlan(e, m, i, txBase, rxBase, alignment);
+        NdisWriteErrorLogEntry(h, NDIS_ERROR_CODE_UNSUPPORTED_CONFIGURATION, 9,
+            MTS_DIAG_MARKER, (ULONG)19, i, reason, e->Raw.LowPart,
+            (ULONG)e->Raw.HighPart, e->RawLength, (ULONG)e->Logical, e->UsableLength);
+        if (reason != MtsDmaOk)
+            break;
+    }
+
+done:
+    /* All common buffers remained unpublished. Release in reverse order
+     * on every exit before unregistering the DMA handle. */
+    for (ULONG i = MTS_DMA_EXTENTS; i != 0; --i) {
+        MTS_DMA_EXTENT *e = &m[i - 1U];
+        if (e->Cpu) {
+            NdisMFreeSharedMemory(h, e->RawLength, TRUE, e->Cpu, e->Raw);
+            ++freed;
+        }
+    }
+    if (dma)
+        NdisMDeregisterScatterGatherDma(dma);
+    txCtrl = MtsRead32(mapped, MtsTxControl);
+    rxCtrl = MtsRead32(mapped, MtsRxControl);
+    txAfter = MtsRead32(mapped, MtsTxBase);
+    rxAfter = MtsRead32(mapped, MtsRxBase);
+    if (reason == MtsDmaOk &&
+        (txCtrl || rxCtrl || txAfter != txBase || rxAfter != rxBase))
+        reason = MtsDmaStateChanged;
+    NdisWriteErrorLogEntry(h, NDIS_ERROR_CODE_UNSUPPORTED_CONFIGURATION, 9,
+        MTS_DIAG_MARKER, (ULONG)18, reason, (ULONG)status, desc.ScatterGatherListSize,
+        alignment, allocated, freed, total);
+    NdisWriteErrorLogEntry(h, NDIS_ERROR_CODE_UNSUPPORTED_CONFIGURATION, 9,
+        MTS_DIAG_MARKER, (ULONG)20, reason, txBase, rxBase, txAfter, rxAfter, txCtrl, rxCtrl);
 }
 
 /* Baikal owns a 4 KiB resource, not the Sky2 register aperture.
@@ -2967,7 +3134,11 @@ static NDIS_STATUS MtsProbe(NDIS_HANDLE h, PNDIS_RESOURCE_LIST res)
         MTS_DIAG_MARKER, (ULONG)13, smi, control0c, config30, config74,
         control78, error9c, configAc);
 
-    MtsPhyProbe(h, (PUCHAR)mapped, &s, barAddress, pciCommand, pciClass, clock, smi);
+    ULONG phyResult = MtsPhyProbe(h, (PUCHAR)mapped, &s, barAddress, pciCommand, pciClass, clock, smi);
+    /* Keep M0/M1 passive refusal unchanged. Only a successful PHY test
+     * can reach the unpublished NDIS common-buffer qualification. */
+    if (phyResult == MtsPhyOk)
+        MtsDmaProbe(h, (PUCHAR)mapped, phyResult, txBase, rxBase);
     NdisMUnmapIoSpace(h, mapped, match->u.Memory.Length);
 
     /* No independent glue-owner interface yet, so deliberately fail start
