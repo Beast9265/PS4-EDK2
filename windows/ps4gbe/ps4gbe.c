@@ -27,6 +27,7 @@
 #include <ndis.h>
 #include <ntstrsafe.h>
 #include "sky2_regs.h"
+#include "mts_glue_interface.h"
 
 #define PS4GBE_TAG              'eg4P'
 #define PS4GBE_VENDOR_DESC      "Sony PS4 Gigabit Ethernet (Yukon-2)"
@@ -3043,6 +3044,190 @@ static ULONG MtsVerifyDescriptors(const MTS_DMA_EXTENT *m,
     return MtsDmaOk;
 }
 
+/* Packet core following Linux MTS2's four-DWORD descriptors. This build
+ * only executes it on unpublished buffers; no hardware sees ownership. */
+#define MTS_DESC_FS 0x20000000U
+#define MTS_DESC_LS 0x10000000U
+#define MTS_RX_BAD_FLAGS (0x01000000U | 0x02000000U | 0x00100000U)
+#define MTS_FRAME_MIN 14U
+#define MTS_FRAME_MAX 1514U
+#define MTS_FRAME_PAD 60U
+
+typedef struct _MTS_TX_QUEUE {
+    ULONG Head, Tail, Count;
+    ULONG Length[MTS_DMA_SLOTS];
+} MTS_TX_QUEUE;
+
+static ULONG MtsNextSlot(ULONG slot)
+{
+    return (slot + 1U) & (MTS_DMA_SLOTS - 1U);
+}
+
+static int MtsFrameSupported(const UCHAR *frame, ULONG n)
+{
+    if (!frame || n < MTS_FRAME_MIN || n > MTS_FRAME_MAX) return 0;
+    if ((frame[12] == 0x81 && frame[13] == 0) ||
+        (frame[12] == 0x88 && frame[13] == 0xa8)) return 0;
+    return 1;
+}
+
+/* -1: unexpected ledger/descriptor; 0: no room/invalid frame;
+ * 1: prepared. Ownership changes last, after a coherent barrier.
+ * Future live caller must serialize TX publication/reclaim. */
+static int MtsTxPrepare(const MTS_DMA_EXTENT *m, MTS_TX_QUEUE *q,
+                        const UCHAR *frame, ULONG n)
+{
+    ULONG slot = q->Head, size, eor, word0;
+    volatile MTS_DESCRIPTOR *ring = (volatile MTS_DESCRIPTOR *)MtsDmaCpu(&m[0]);
+    volatile MTS_DESCRIPTOR *d;
+    PUCHAR buf;
+    if (slot >= MTS_DMA_SLOTS || q->Tail >= MTS_DMA_SLOTS || q->Count > MTS_DMA_SLOTS)
+        return -1;
+    if (!MtsFrameSupported(frame, n) || q->Count == MTS_DMA_SLOTS) return 0;
+    if (q->Length[slot]) return -1;
+    eor = slot == MTS_DMA_SLOTS - 1U ? MTS_DESC_EOR : 0;
+    d = &ring[slot];
+    if (d->Word[0] != (MTS_DESC_COWN | eor) || d->Word[2] != MTS_DESC_TX_SENTINEL)
+        return -1;
+    size = n < MTS_FRAME_PAD ? MTS_FRAME_PAD : n;
+    buf = MtsDmaCpu(&m[2]) + slot * MTS_DMA_BUFFER_BYTES;
+    for (ULONG i = 0; i < n; ++i) buf[i] = frame[i];
+    for (ULONG i = n; i < size; ++i) buf[i] = 0;
+    d->Word[1] = (ULONG)(m[2].Logical + slot * MTS_DMA_BUFFER_BYTES);
+    d->Word[2] = d->Word[3] = 0;
+    word0 = MTS_DESC_COWN | eor | MTS_DESC_FS | MTS_DESC_LS | size;
+    d->Word[0] = word0;
+    q->Length[slot] = size;
+    q->Head = MtsNextSlot(slot);
+    ++q->Count;
+    KeMemoryBarrier();
+    d->Word[0] = word0 & ~MTS_DESC_COWN;
+    return 1;
+}
+
+static int MtsTxRetire(const MTS_DMA_EXTENT *m, MTS_TX_QUEUE *q, ULONG *length)
+{
+    ULONG slot = q->Tail, eor;
+    volatile MTS_DESCRIPTOR *ring = (volatile MTS_DESCRIPTOR *)MtsDmaCpu(&m[0]);
+    volatile MTS_DESCRIPTOR *d;
+    *length = 0;
+    if (q->Head >= MTS_DMA_SLOTS || slot >= MTS_DMA_SLOTS || q->Count > MTS_DMA_SLOTS)
+        return -1;
+    if (!q->Count) return 0;
+    if (!q->Length[slot]) return -1;
+    d = &ring[slot];
+    if (!(d->Word[0] & MTS_DESC_COWN)) return 0;
+    KeMemoryBarrier();
+    if (d->Word[2] >= MTS_DESC_TX_SENTINEL) return 0;
+    if (d->Word[1] != (ULONG)(m[2].Logical + slot * MTS_DMA_BUFFER_BYTES))
+        return -1;
+    *length = q->Length[slot];
+    eor = slot == MTS_DMA_SLOTS - 1U ? MTS_DESC_EOR : 0;
+    d->Word[1] = d->Word[3] = 0;
+    d->Word[2] = MTS_DESC_TX_SENTINEL;
+    d->Word[0] = MTS_DESC_COWN | eor;
+    q->Length[slot] = 0;
+    q->Tail = MtsNextSlot(slot);
+    --q->Count;
+    return 1;
+}
+
+/* 0=no packet, 1=independent frame copy, 2=invalid frame recycled,
+ * -1=bad descriptor address/index, no recycle. Never dereference
+ * a virtual/physical address supplied in a device descriptor. */
+static int MtsRxTake(const MTS_DMA_EXTENT *m, ULONG *tail,
+                     PUCHAR copy, ULONG capacity, ULONG *length)
+{
+    ULONG slot = *tail, raw, bytes, eor, expected;
+    volatile MTS_DESCRIPTOR *ring = (volatile MTS_DESCRIPTOR *)MtsDmaCpu(&m[1]);
+    volatile MTS_DESCRIPTOR *d;
+    PUCHAR buf;
+    int result = 2;
+    *length = 0;
+    if (slot >= MTS_DMA_SLOTS) return -1;
+    d = &ring[slot];
+    raw = d->Word[0];
+    if (!(raw & MTS_DESC_COWN)) return 0;
+    KeMemoryBarrier();
+    expected = (ULONG)(m[3].Logical + slot * MTS_DMA_BUFFER_BYTES);
+    if (d->Word[1] != expected) return -1;
+    buf = MtsDmaCpu(&m[3]) + slot * MTS_DMA_BUFFER_BYTES;
+    bytes = raw & 0x7ffU;
+    if ((raw & (MTS_DESC_FS | MTS_DESC_LS)) == (MTS_DESC_FS | MTS_DESC_LS) &&
+        !(raw & MTS_RX_BAD_FLAGS) && bytes <= capacity && MtsFrameSupported(buf, bytes)) {
+        for (ULONG i = 0; i < bytes; ++i) copy[i] = buf[i];
+        *length = bytes;
+        result = 1;
+    }
+    eor = slot == MTS_DMA_SLOTS - 1U ? MTS_DESC_EOR : 0;
+    d->Word[0] = MTS_DESC_COWN | MTS_DMA_BUFFER_BYTES | eor;
+    d->Word[1] = expected;
+    KeMemoryBarrier();
+    d->Word[0] = MTS_DMA_BUFFER_BYTES | eor;
+    *tail = MtsNextSlot(slot);
+    return result;
+}
+
+/* CPU simulation only. Verify ring full/wrap, completion, RX copy/drop,
+ * and restore every byte to the qualified initial state. */
+static ULONG MtsPacketSelfTest(NDIS_HANDLE h, MTS_DMA_STATE *held)
+{
+    MTS_DMA_EXTENT *m = held->Extent;
+    MTS_TX_QUEUE q = {0};
+    UCHAR frame[60] = {0}, copy[60];
+    volatile MTS_DESCRIPTOR *tx = (volatile MTS_DESCRIPTOR *)MtsDmaCpu(&m[0]);
+    volatile MTS_DESCRIPTOR *rx = (volatile MTS_DESCRIPTOR *)MtsDmaCpu(&m[1]);
+    ULONG sent = 0, retired = 0, accepted = 0, dropped = 0, full = 0, length, tail = 0;
+    ULONG tc, rc, zeros, verified, reason = 1;
+    frame[0] = 2; frame[6] = 2; frame[12] = 0x08;
+    for (ULONG i = 0; i < MTS_DMA_SLOTS; ++i) {
+        if (MtsTxPrepare(m, &q, frame, 14) != 1) goto restore;
+        ++sent;
+    }
+    if (MtsTxPrepare(m, &q, frame, 14) != 0) goto restore;
+    full = 1;
+    if (MtsTxRetire(m, &q, &length) != 0) goto restore;
+    for (ULONG i = 0; i < MTS_DMA_SLOTS; ++i) {
+        /* Inject completion in CPU-only buffers. */
+        tx[i].Word[2] = 0;
+        tx[i].Word[0] |= MTS_DESC_COWN;
+        if (MtsTxRetire(m, &q, &length) != 1 || length != 60) goto restore;
+        ++retired;
+    }
+    if (q.Count || q.Head || q.Tail || MtsTxPrepare(m, &q, frame, 60) != 1) goto restore;
+    ++sent;
+    tx[0].Word[2] = 0; tx[0].Word[0] |= MTS_DESC_COWN;
+    if (MtsTxRetire(m, &q, &length) != 1) goto restore;
+    ++retired;
+    for (ULONG i = 0; i < MTS_DMA_SLOTS; ++i) {
+        PUCHAR buf = MtsDmaCpu(&m[3]) + i * MTS_DMA_BUFFER_BYTES;
+        for (ULONG j = 0; j < sizeof(frame); ++j) buf[j] = frame[j];
+        rx[i].Word[0] = MTS_DESC_COWN | MTS_DESC_FS | MTS_DESC_LS | 60 |
+            (i == MTS_DMA_SLOTS - 1U ? MTS_DESC_EOR : 0) |
+            ((i & 1U) ? 0x01000000U : 0);
+        int result = MtsRxTake(m, &tail, copy, sizeof(copy), &length);
+        if (i & 1U) {
+            if (result != 2 || length) goto restore;
+            ++dropped;
+        } else {
+            if (result != 1 || length != sizeof(frame)) goto restore;
+            for (ULONG j = 0; j < sizeof(frame); ++j)
+                if (copy[j] != frame[j]) goto restore;
+            ++accepted;
+        }
+    }
+    if (tail || MtsRxTake(m, &tail, copy, sizeof(copy), &length) != 0) goto restore;
+    reason = 0;
+restore:
+    MtsPrepareDescriptors(m);
+    verified = MtsVerifyDescriptors(m, &tc, &rc, &zeros) == MtsDmaOk &&
+        tc == MTS_DMA_SLOTS && rc == MTS_DMA_SLOTS && zeros == 0xc6000U;
+    if (!verified) reason = 2;
+    NdisWriteErrorLogEntry(h, NDIS_ERROR_CODE_UNSUPPORTED_CONFIGURATION, 9,
+        MTS_DIAG_MARKER, (ULONG)29, reason, sent, retired, accepted, dropped, full, verified);
+    return reason;
+}
+
 /* Required callback for SG registration; no NBL/SG operation is ever
  * submitted by this probe. NDIS cannot invoke it for any requested work. */
 static MINIPORT_PROCESS_SG_LIST MtsDmaProbeSgComplete;
@@ -3247,10 +3432,65 @@ done:
         devCaps, devCtrlStatus, irqFlags);
 }
 
+/* Qualify Linux MTS2's stop acknowledgement on the already-idle
+ * inherited layout only, after a live gate sample. No new ring base,
+ * DMA address, start bit or IRQ acknowledgement. Restore exactly the
+ * inherited mask on success. This is NOT proof of draining active DMA. */
+static ULONG MtsIdleStopProbe(NDIS_HANDLE h, PUCHAR mapped, ULONG txBase, ULONG rxBase)
+{
+    ULONG reason = 1, tx = 0xffffffffU, rx = 0xffffffffU, before = 0xffffffffU;
+    ULONG mask = 0xffffffffU, txCurrent, rxCurrent, txStable = 0, rxStable = 0;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) goto done;
+    tx = MtsRead32(mapped, MtsTxControl);
+    rx = MtsRead32(mapped, MtsRxControl);
+    before = mask = MtsRead32(mapped, MtsIrqMask);
+    txCurrent = MtsRead32(mapped, MtsTxCurrent);
+    rxCurrent = MtsRead32(mapped, MtsRxCurrent);
+    if (tx || rx || mask != 0x1018U || txBase != 0x10000000U || rxBase != 0x10004000U ||
+        MtsRead32(mapped, MtsTxBase) != txBase || MtsRead32(mapped, MtsRxBase) != rxBase ||
+        txCurrent < txBase || txCurrent >= txBase + MTS_DMA_RING_BYTES ||
+        rxCurrent < rxBase || rxCurrent >= rxBase + MTS_DMA_RING_BYTES ||
+        (txCurrent & 15U) || (rxCurrent & 15U)) goto done;
+
+    WRITE_REGISTER_ULONG((volatile ULONG *)(mapped + MtsIrqMask), 0x007ffffaU);
+    mask = MtsRead32(mapped, MtsIrqMask);
+    reason = 2;
+    if (mask != 0x007ffffaU) goto done;
+    for (ULONG engine = 0; engine < 2; ++engine) {
+        enum mts_register control = engine ? MtsRxControl : MtsTxControl;
+        ULONG *v = engine ? &rx : &tx;
+        reason = 3U + engine;
+        WRITE_REGISTER_ULONG((volatile ULONG *)(mapped + control), 2);
+        for (ULONG attempt = 0; ; ++attempt) {
+            *v = MtsRead32(mapped, control);
+            if (*v == 0xffffffffU) goto done;
+            if (!*v) break;
+            if (attempt == 100) goto done;
+            NdisMSleep(1000);
+        }
+    }
+    reason = 5;
+    tx = MtsRead32(mapped, MtsTxControl);
+    rx = MtsRead32(mapped, MtsRxControl);
+    mask = MtsRead32(mapped, MtsIrqMask);
+    txStable = MtsRead32(mapped, MtsTxCurrent) == txCurrent &&
+        MtsRead32(mapped, MtsTxBase) == txBase;
+    rxStable = MtsRead32(mapped, MtsRxCurrent) == rxCurrent &&
+        MtsRead32(mapped, MtsRxBase) == rxBase;
+    if (tx || rx || mask != 0x007ffffaU || !txStable || !rxStable) goto done;
+    WRITE_REGISTER_ULONG((volatile ULONG *)(mapped + MtsIrqMask), before);
+    mask = MtsRead32(mapped, MtsIrqMask);
+    reason = mask == before ? 0 : 6;
+done:
+    NdisWriteErrorLogEntry(h, NDIS_ERROR_CODE_UNSUPPORTED_CONFIGURATION, 9,
+        MTS_DIAG_MARKER, (ULONG)30, reason, tx, rx, before, mask, txStable, rxStable);
+    return reason;
+}
+
 /* Baikal owns a 4 KiB resource, not the Sky2 register aperture.
  * The mapping never reaches ADAPTER.Regs or any legacy reset/cleanup path. */
 static NDIS_STATUS MtsProbeEx(NDIS_HANDLE h, PNDIS_RESOURCE_LIST res,
-                              MTS_DMA_STATE *held, UCHAR *mac)
+                              MTS_DMA_STATE *held, UCHAR *mac, int testStop)
 {
     ULONG bar0 = 0, barHigh = 0, pciCommand = 0, pciClass = 0;
     ULONGLONG barAddress = 0;
@@ -3388,6 +3628,9 @@ static NDIS_STATUS MtsProbeEx(NDIS_HANDLE h, PNDIS_RESOURCE_LIST res,
     if (phyResult == MtsPhyOk) {
         MtsPciCapabilities(h, pciCommand);
         dmaResult = MtsDmaProbe(h, (PUCHAR)mapped, phyResult, txBase, rxBase, mac ? held : NULL);
+        if (dmaResult == MtsDmaOk && testStop && held && mac &&
+            MtsIdleStopProbe(h, (PUCHAR)mapped, txBase, rxBase))
+            dmaResult = MtsDmaStateChanged;
     }
     NdisMUnmapIoSpace(h, mapped, match->u.Memory.Length);
 
@@ -3664,6 +3907,54 @@ static NTSTATUS MtsQueryCompletion(PDEVICE_OBJECT device, PIRP irp, PVOID contex
     return STATUS_MORE_PROCESSING_REQUIRED;
 }
 
+/* Query the live gate through its separately PnP-owned device.
+ * The file reference lives only across this internal kernel request. */
+static NTSTATUS MtsGlueQuery(NDIS_HANDLE h)
+{
+    PWSTR links = NULL;
+    UNICODE_STRING name;
+    PFILE_OBJECT file = NULL;
+    PDEVICE_OBJECT target = NULL;
+    MTS_GLUE_SNAPSHOT snap = {0};
+    IO_STATUS_BLOCK ios = {0};
+    KEVENT done;
+    PIRP irp;
+    ULONG found = 0;
+    NTSTATUS st = IoGetDeviceInterfaces(&MtsGlueInterfaceGuid, NULL, 0, &links);
+    if (!NT_SUCCESS(st)) goto out;
+    if (!links || !*links) { st = STATUS_NOT_FOUND; goto out; }
+    RtlInitUnicodeString(&name, links);
+    found = 1;
+    if (links[name.Length / sizeof(WCHAR) + 1]) {
+        found = 2; st = STATUS_DEVICE_CONFIGURATION_ERROR; goto out;
+    }
+    st = IoGetDeviceObjectPointer(&name, FILE_READ_DATA, &file, &target);
+    if (!NT_SUCCESS(st)) goto out;
+    KeInitializeEvent(&done, NotificationEvent, FALSE);
+    ios.Status = STATUS_UNSUCCESSFUL;
+    irp = IoBuildDeviceIoControlRequest(IOCTL_MTS_GLUE_SNAPSHOT, target,
+        NULL, 0, &snap, sizeof(snap), TRUE, &done, &ios);
+    if (!irp) { st = STATUS_INSUFFICIENT_RESOURCES; goto out; }
+    IoGetNextIrpStackLocation(irp)->FileObject = file;
+    st = IoCallDriver(target, irp);
+    if (st == STATUS_PENDING) {
+        KeWaitForSingleObject(&done, Executive, KernelMode, FALSE, NULL);
+        st = ios.Status;
+    }
+    if (NT_SUCCESS(st) &&
+        (ios.Information != sizeof(snap) || snap.Version != MTS_GLUE_SNAPSHOT_VERSION ||
+         snap.VendorDevice != 0x90db104dU || snap.Bus != 0 || snap.DeviceFunction != 0x00140004U ||
+         !snap.Generation || snap.Flags != MTS_GLUE_LIVE_GATE || snap.GateValue))
+        st = STATUS_DEVICE_CONFIGURATION_ERROR;
+out:
+    if (file) ObDereferenceObject(file);
+    if (links) ExFreePool(links);
+    NdisWriteErrorLogEntry(h, NDIS_ERROR_CODE_UNSUPPORTED_CONFIGURATION, 9,
+        MTS_DIAG_MARKER, (ULONG)28, (ULONG)st, found, snap.Version, snap.VendorDevice,
+        snap.GateValue, snap.Generation, snap.Flags);
+    return st;
+}
+
 static void MtsResetInterfaceProbe(NDIS_HANDLE h)
 {
     PDEVICE_OBJECT lower = NULL;
@@ -3730,7 +4021,9 @@ static NDIS_STATUS MtsStartAdapter(PADAPTER A, PNDIS_RESOURCE_LIST res)
     A->MtsDma = NdisAllocateMemoryWithTagPriority(h, sizeof(*A->MtsDma), PS4GBE_TAG, NormalPoolPriority);
     if (!A->MtsDma) goto done;
     NdisZeroMemory(A->MtsDma, sizeof(*A->MtsDma));
-    st = MtsProbeEx(h, res, A->MtsDma, A->PermAddr);
+    /* Gate query is optional for disconnected starts, but required for
+     * idle stop qualification; not a durable glue lease. */
+    st = MtsProbeEx(h, res, A->MtsDma, A->PermAddr, NT_SUCCESS(MtsGlueQuery(h)));
     if (st != NDIS_STATUS_SUCCESS) goto done;
     if (!ValidEther(A->PermAddr)) {
         st = NDIS_STATUS_INVALID_DATA;
@@ -3738,6 +4031,10 @@ static NDIS_STATUS MtsStartAdapter(PADAPTER A, PNDIS_RESOURCE_LIST res)
     }
     NdisMoveMemory(A->CurrAddr, A->PermAddr, ETH_ALEN);
     MtsResetInterfaceProbe(h);
+    if (MtsPacketSelfTest(h, A->MtsDma)) {
+        st = NDIS_STATUS_INVALID_DATA;
+        goto done;
+    }
 
     st = NDIS_STATUS_RESOURCES;
     A->MtsRxIndication = NdisAllocateMemoryWithTagPriority(h,
