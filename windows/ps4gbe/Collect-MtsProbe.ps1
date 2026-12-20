@@ -24,6 +24,8 @@ $Fields = @{
     11 = @('Reason','Status','RawCount','TranslatedCount','GateAddressLow','GateAddressHigh','GateValue')
     12 = @('GlueStartStatus')
     13 = @('SMI00','Control0C','Config30','Config74','Control78','ErrorControl9C','ConfigAC')
+    14 = @('Reason','Step','PHYID2','PHYID3','Page','BMCR','LastSMI')
+    15 = @('Reason','Step','MMD30_0147','BMSRFirst','BMSRSecond','MAC04After','LastSMI')
 }
 function Read-HexLE32([string]$Hex, [int]$At) {
     [Convert]::ToUInt32(($Hex.Substring($At+6,2) + $Hex.Substring($At+4,2) +
@@ -35,7 +37,7 @@ function Get-MtsRecord([string]$Hex) {
     for ($i=0; $i+16 -le $Hex.Length; $i+=2) {
         if ($Hex.Substring($i,8) -ine '3053544D') { continue }
         $stage = Read-HexLE32 $Hex ($i+8)
-        if ($stage -lt 1 -or $stage -gt 13) { continue }
+        if ($stage -lt 1 -or $stage -gt 15) { continue }
         $stage = [int]$stage
         $names = $Fields[$stage]
         if ($i+16+8*$names.Count -gt $Hex.Length) { continue }
@@ -68,6 +70,24 @@ function Format-MtsRecord($Record) {
             '  Ethernet gate zero={0}; read-only sample is NOT an ownership/lifetime guarantee for DMA.' -f ($Record.Values.GateValue -eq 0)
         }
     }
+    if ($Record.Stage -eq 14 -or $Record.Stage -eq 15) {
+        $why = $Record.Values.Reason
+        $reasons = @('reads completed','hardware baseline rejected','not PASSIVE_LEVEL',
+                     'SMI all ones','SMI busy before command','SMI W1C clear failed',
+                     'SMI completion timeout','SMI completion still busy','MMD reread failed',
+                     'unexpected PHY ID','unexpected PHY page/BMCR','command not allowlisted')
+        if ($why -lt $reasons.Count) { '  PHY result: {0}, step={1}' -f $reasons[$why],$Record.Values.Step }
+        if ($Record.Stage -eq 15) {
+            $m = $Record.Values.MMD30_0147
+            $b = $Record.Values.BMSRSecond
+            if ($m -ne [uint32]::MaxValue) {
+                '  MMD30:0147 shutdown-residue bit4={0} (read only, not cleared)' -f (($m -band 16) -ne 0)
+            }
+            if ($b -ne [uint32]::MaxValue -and $b -ne 0xffff) {
+                '  PHY BMSR current link={0}, autoneg complete={1} (not an NDIS indication)' -f (($b -band 4) -ne 0),(($b -band 32) -ne 0)
+            }
+        }
+    }
     if ($Record.Stage -eq 8) {
         $issues = $Record.Values.BaselineIssues
         if ($issues -eq 0) { '  Matches the Linux MAC/ring-control comparison, NOT proof of safe DMA or glue ownership.' }
@@ -84,14 +104,19 @@ if ($SelfTest) {
     $r = @(Get-MtsRecord '3053544D08000000010200000504030210000000')
     if ($r.Count -ne 1 -or $r[0].Values.BaselineIssues -ne 16) { throw 'stage 8 decode failed' }
     if (@(Get-MtsRecord '3053544D03000000').Count -ne 0) { throw 'truncated record accepted' }
-    if (@(Get-MtsRecord '3053544D0E00000000000000').Count -ne 0) { throw 'unknown stage accepted' }
+    if (@(Get-MtsRecord '3053544D1000000000000000').Count -ne 0) { throw 'unknown stage accepted' }
     $r = @(Get-MtsRecord '3053544D09000000040000C200000000000000C20000000001000000')
     if ($r.Count -ne 1 -or $r[0].Stage -ne 9 -or $r[0].Values.BAR0Low -ne 3254779908 -or $r[0].Values.DecodeValid -ne 1) { throw 'stage 9 decode failed' }
     $r = @(Get-MtsRecord '3053544D0B00000000000000000000000300000003000000500491C80000000000000000')
     if ($r.Count -ne 1 -or $r[0].Stage -ne 11 -or $r[0].Values.RawCount -ne 3 -or $r[0].Values.GateValue -ne 0) { throw 'stage 11 decode failed' }
     $r = @(Get-MtsRecord '3053544D0D00000001000000020000000300000004000000050000000600000007000000')
     if ($r.Count -ne 1 -or $r[0].Stage -ne 13 -or $r[0].Values.ConfigAC -ne 7) { throw 'stage 13 decode failed' }
-    'MTS collector decode tests: 7 passed'
+    $r = @(Get-MtsRecord '3053544d0e0000000000000008000000a203000041940000000000004010000000804d79')
+    if ($r.Count -ne 1 -or $r[0].Values.PHYID2 -ne 0x03a2 -or $r[0].Values.PHYID3 -ne 0x9441) { throw 'stage 14 PHY decode failed' }
+    $r = @(Get-MtsRecord '3053544d0f000000000000000800000010000000497900004d790000180b000000804d79')
+    if ($r.Count -ne 1 -or $r[0].Values.MMD30_0147 -ne 0x10 -or $r[0].Values.BMSRSecond -ne 0x794d) { throw 'stage 15 PHY decode failed' }
+    if (((Format-MtsRecord $r[0]) -join ' ') -notmatch 'shutdown-residue bit4=True') { throw 'stage 15 formatted residue missing' }
+    'MTS collector decode tests: 9 passed'
     return
 }
 & {
