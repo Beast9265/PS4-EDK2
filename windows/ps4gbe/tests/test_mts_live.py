@@ -8,6 +8,7 @@ core=(root/'txprobe/live_core.h').read_text()
 const=src[src.index('#define TX_RING_BYTES'):src.index('typedef struct {\n    volatile TX_DESC *Ring;')]
 rx=src[src.index('#define RX_POOL_BYTES'):src.index('typedef struct {\n    ULONG Seen, Good')]
 plan=src[src.index('static int RxPlan('):src.index('/* Count actual hardware completions')]
+guards=src[src.index('static ULONG RxCheckGuards('):src.index('/* End portable RX probe core.') ]
 mmio=src[src.index('static ULONG TxRead('):src.index('static void TxWrite(')]
 shim=r'''
 #include <assert.h>
@@ -34,6 +35,7 @@ int main(void) {
     assert(RxPlan(raw,0x20001000,&l.Tx));
     assert(RxPlan(raw+RX_RAW_BYTES,0x20001000+RX_RAW_BYTES,&l.Rx));
     assert(l.Tx.PoolBus+RX_POOL_BYTES<=l.Rx.RingBus);
+    memset(raw,0xa5,sizeof(raw));
     LivePrepare(&l);
     regs[0x44/4]=regs[0x3c/4]=l.Tx.RingBus;
     regs[0x48/4]=regs[0x40/4]=l.Rx.RingBus;
@@ -98,6 +100,38 @@ int main(void) {
         assert(LiveRetire(&l)==1);
     }
     assert(l.Completed==1&&l.Submitted==1&&LiveLedgerValid(&l));
+    ULONG snapshot[7], g[7]={0,0,0,0,0,1,0};
+    LiveStopSnapshot((PUCHAR)regs,snapshot);
+    assert(LiveStopValid(&l,snapshot));
+    regs[0x34/4]=8;
+    LiveStopSnapshot((PUCHAR)regs,snapshot);
+    assert(!LiveStopValid(&l,snapshot));
+    regs[0x34/4]=0;
+    regs[0x40/4]+=1;
+    LiveStopSnapshot((PUCHAR)regs,snapshot);
+    assert(!LiveStopValid(&l,snapshot));
+    regs[0x40/4]-=1;
+    LiveStopGuards(&l,raw,g);
+    assert(g[0]==0&&g[1]==256&&g[2]==256&&g[3]&&g[4]);
+    raw[0]=0;
+    LiveStopGuards(&l,raw,g);
+    assert(g[0]&&!g[4]);
+    raw[0]=0xa5;
+    ((UCHAR *)l.Tx.Ring)[TX_SLOTS*16]=1;
+    LiveStopGuards(&l,raw,g);
+    assert(g[0]&&!g[3]);
+    ((UCHAR *)l.Tx.Ring)[TX_SLOTS*16]=0;
+    l.Tx.Ring[0].Word[3]=1;
+    LiveStopGuards(&l,raw,g);
+    assert(g[0]&&g[1]==255);
+    l.Tx.Ring[0].Word[3]=0;
+    l.Rx.Ring[0].Word[1]^=4;
+    LiveStopGuards(&l,raw,g);
+    assert(g[0]&&g[2]==255);
+    l.Rx.Ring[0].Word[1]^=4;
+    LiveStopGuards(&l,raw,g);
+    assert(!g[0]);
+    puts("M9 stop evidence: controls, cursors, TX descriptor, RX address, ring padding and raw guards checked");
     ULONG slot=l.RxSlot,len;
     volatile TX_DESC *r=&l.Rx.Ring[slot];
     r->Word[0]=0xb100003c;
@@ -116,7 +150,8 @@ int main(void) {
 }
 '''
 with tempfile.TemporaryDirectory() as d:
-    p=Path(d)/'test.c'; p.write_text(shim+const+rx+plan+mmio+core+case)
+    p=Path(d)/'test.c'; p.write_text(shim+const+rx+plan+mmio+guards+core+case)
     subprocess.run([os.environ.get('CC','cc'),'-std=c11','-Wall','-Wextra','-Werror','-O2',str(p),'-o',str(Path(d)/'test')],check=True)
     subprocess.run([str(Path(d)/'test')],check=True)
+
 
