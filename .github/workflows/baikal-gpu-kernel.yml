@@ -29,10 +29,10 @@ jobs:
         run: |
           set -euxo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y clang-18 lld-18 unzip
+          sudo apt-get install -y clang-20 lld-20 unzip
           mkdir -p "$RUNNER_TEMP/llvm-bin"
-          ln -s "$(command -v clang-cl-18)" "$RUNNER_TEMP/llvm-bin/clang-cl"
-          ln -s "$(command -v lld-link-18)" "$RUNNER_TEMP/llvm-bin/lld-link"
+          ln -s "$(command -v clang-cl-20)" "$RUNNER_TEMP/llvm-bin/clang-cl"
+          ln -s "$(command -v lld-link-20)" "$RUNNER_TEMP/llvm-bin/lld-link"
           echo "$RUNNER_TEMP/llvm-bin" >> "$GITHUB_PATH"
       - uses: actions/cache@v4
         with:
