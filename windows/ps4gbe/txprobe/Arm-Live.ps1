@@ -7,7 +7,7 @@ if ($d.Count -ne 1 -or $d[0].Status -ne 'OK') { throw 'MTS hardware owner not re
 $svc = (Get-PnpDeviceProperty -InstanceId $d[0].InstanceId -KeyName DEVPKEY_Device_Service).Data
 if ($svc -ne 'ps4mtstxprobe') { throw "Wrong driver ($svc); do not arm" }
 $version = (Get-PnpDeviceProperty -InstanceId $d[0].InstanceId -KeyName DEVPKEY_Device_DriverVersion).Data
-if ($version -ne '1.0.0.16') { throw "Wrong diagnostic version ($version); install M8 first" }
+if ($version -ne '1.0.0.17') { throw "Wrong diagnostic version ($version); install M9 first" }
 $glue = @(Get-PnpDevice -PresentOnly | Where-Object InstanceId -like 'PCI\VEN_104D&DEV_90DB*')
 if ($glue.Count -ne 1 -or $glue[0].Status -ne 'OK') { throw 'Glue device not ready' }
 $base = [Microsoft.Win32.Registry]::LocalMachine.OpenSubKey('SYSTEM\CurrentControlSet\Services\ps4mtstxprobe\Parameters', $true)
@@ -16,7 +16,7 @@ try {
     # Delete an old key first, so CreateSubKey cannot reopen a persistent key.
     $previous = $base.OpenSubKey('LiveArm')
     if ($previous) {
-        try { if ($previous.GetValue('RunLiveAttempted', 0) -eq 1) { throw 'M8 already attempted this boot. Cold shutdown required.' } }
+        try { if ($previous.GetValue('RunLiveAttempted', 0) -eq 1) { throw 'M9 already attempted this boot. Cold shutdown required.' } }
         finally { $previous.Dispose() }
     }
     $base.DeleteSubKeyTree('LiveArm', $false)
@@ -35,5 +35,6 @@ try {
 } finally {
     $base.Dispose()
 }
+
 
 
