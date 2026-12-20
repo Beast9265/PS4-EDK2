@@ -1,9 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0-only
- * Explicitly armed, boot-lifetime Baikal TX-only hardware diagnostic.
+ * Explicitly armed, boot-lifetime Baikal TX or RX hardware diagnostic.
  * Derived from the validated PS4 MTS NDIS and glue code; hardware sequence
  * per GPL-2.0 Linux MTS2 (meerzulee/linux-psx) and register documentation
  * (Gcsman110/ps4-mts-linux-driver). NOT a production network driver.
- * No active RX, no user IOCTL, no PCI config writes, no arbitrary frames.
+ * Mutually exclusive TX/RX modes, no user IOCTL, no PCI writes or arbitrary TX frames.
  */
 #include <ntddk.h>
 #include "../mts_glue_interface.h"
@@ -98,7 +98,7 @@ static NTSTATUS TxReadConfig(TX_EXTENSION *e, ULONG *cfg, ULONG length)
 }
 
 
-static NTSTATUS TxConsumeArm(BOOLEAN *armed)
+static NTSTATUS TxConsumeArm(ULONG *mode)
 {
     UNICODE_STRING path, name;
     OBJECT_ATTRIBUTES oa;
@@ -106,7 +106,7 @@ static NTSTATUS TxConsumeArm(BOOLEAN *armed)
     ULONG zero = 0, size;
     NTSTATUS status;
     struct { KEY_VALUE_PARTIAL_INFORMATION Info; ULONG Extra; } val;
-    *armed = FALSE;
+    *mode = 0;
     RtlInitUnicodeString(&path, L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\ps4mtstxprobe\\Parameters\\LiveArm");
     RtlInitUnicodeString(&name, L"RunTxOnce");
     InitializeObjectAttributes(&oa, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
@@ -117,12 +117,12 @@ static NTSTATUS TxConsumeArm(BOOLEAN *armed)
     if (NT_SUCCESS(status) && val.Info.Type == REG_DWORD && val.Info.DataLength == sizeof(ULONG)) {
         ULONG value;
         RtlCopyMemory(&value, val.Info.Data, sizeof(value));
-        if (value == 1) {
+        if (value == 1 || value == 2) {
             /* Arm-TxOnce.ps1 creates LiveArm as a volatile key. Consume
              * the arm before any BAR or DMA operation; cold reboot also
              * removes it even if the driver never got here. */
             status = ZwSetValueKey(key, &name, 0, REG_DWORD, &zero, sizeof(zero));
-            if (NT_SUCCESS(status)) *armed = TRUE;
+            if (NT_SUCCESS(status)) *mode = value;
         } else if (value != 0) status = STATUS_INVALID_PARAMETER;
     } else if (NT_SUCCESS(status)) status = STATUS_INVALID_PARAMETER;
     ZwClose(key);
@@ -356,6 +356,300 @@ static ULONG TxCheckGuards(TX_LAYOUT *l, const UCHAR mac[6], ULONG *idle, ULONG 
 /* End portable TX probe core. */
 
 
+/* Begin portable RX probe core (same coherent allocation/ownership
+ * contract, no TX address or start/doorbell writes). */
+#define RX_POOL_BYTES 0x60000U
+#define RX_BUFFER_BYTES 0x600U
+#define RX_RAW_BYTES 0x68000U
+#define RX_BAD_FLAGS (0x01000000U|0x02000000U|0x00100000U)
+typedef struct {
+    volatile TX_DESC *Ring;
+    UCHAR *Pool;
+    ULONG RingBus, PoolBus;
+} RX_LAYOUT;
+
+typedef struct {
+    ULONG Seen, Good, Dropped, Matched, MatchSlot, MatchLength, MatchWord0;
+} RX_OBS;
+
+#define MTS_SMI_DONE 0x8000UL
+#define MTS_SMI_BUSY 0x6000UL
+#define MTS_PHY_UNKNOWN 0xffffffffUL
+
+enum mts_phy_result {
+    MtsPhyOk = 0,
+    MtsPhyUnsafeBaseline = 1,
+    MtsPhyWrongIrql = 2,
+    MtsPhyBusError = 3,
+    MtsPhyBusy = 4,
+    MtsPhyClearFailed = 5,
+    MtsPhyTimeout = 6,
+    MtsPhyBadCompletion = 7,
+    MtsPhyRereadFailed = 8,
+    MtsPhyUnknownId = 9,
+    MtsPhyUnexpectedPageOrControl = 10,
+    MtsPhyInvalidCommand = 11,
+    MtsPhyUnexpectedMmd = 12,
+    MtsPhyRestoreMismatch = 13,
+    MtsPhyInvalidStatus = 14
+};
+
+static ULONG RxMdioPhase(PUCHAR mapped, ULONG command, ULONG *value,
+                          ULONG *last, int allowRestore, ULONG *issued)
+{
+    ULONG raw;
+    *value = MTS_PHY_UNKNOWN;
+    if (issued) *issued = 0;
+    /* One qualified write is permitted only by the restore path. */
+    switch (command) {
+    case 0x4200UL: case 0x4300UL: case 0x5f00UL:
+    case 0x4000UL: case 0x4100UL:
+    case 0x01471e20UL: case 0x00001ee0UL:
+        break;
+    case 0x00001e60UL:
+        if (!allowRestore || !issued) return MtsPhyInvalidCommand;
+        break;
+    default:
+        return MtsPhyInvalidCommand;
+    }
+    raw = *last = TxRead(mapped,0);
+    if (raw == MTS_PHY_UNKNOWN)
+        return MtsPhyBusError;
+    if (raw & MTS_SMI_BUSY)
+        return MtsPhyBusy;
+
+    TxWrite(mapped,0, MTS_SMI_DONE);
+    raw = *last = TxRead(mapped,0);
+    if (raw == MTS_PHY_UNKNOWN || (raw & (MTS_SMI_DONE | MTS_SMI_BUSY)))
+        return MtsPhyClearFailed;
+    /* Log an attempted write even if completion subsequently times out. */
+    if (issued) *issued = 1;
+    TxWrite(mapped,0, command);
+
+    /* Init runs at PASSIVE_LEVEL. No unbounded spins or IRQL elevation.
+     * First sample immediately, then up to ten nominal 1 ms sleeps
+     * (Windows scheduling can lengthen them). On timeout do not retry
+     * or submit any later command. */
+    for (ULONG attempt = 0; ; ++attempt) {
+        raw = *last = TxRead(mapped,0);
+        if (raw == MTS_PHY_UNKNOWN)
+            return MtsPhyBusError;
+        if (raw & MTS_SMI_DONE)
+            break;
+        if (attempt == 10)
+            return MtsPhyTimeout;
+        TxWait1ms();
+    }
+    if (raw & MTS_SMI_BUSY)
+        return MtsPhyBadCompletion;
+    /* The native Clause 45 read uses a second completed data sample. */
+    if (command == 0x00001ee0UL) {
+        raw = *last = TxRead(mapped,0);
+        if (raw == MTS_PHY_UNKNOWN || !(raw & MTS_SMI_DONE) ||
+            (raw & MTS_SMI_BUSY))
+            return MtsPhyRereadFailed;
+    }
+    *value = raw >> 16;
+    return MtsPhyOk;
+}
+
+/* Cold boot may reintroduce the MT7531 shutdown-residue bit. Reuse the
+ * already hardware-qualified M0/M1 MDIO sequence, only when link is down
+ * and the exact inherited idle state and identity have been checked. */
+static ULONG RxRestoreCarrier(PUCHAR mapped, ULONG info[7])
+{
+    ULONG id2=~0U,id3=~0U,page=~0U,bmcr=~0U,before=~0U,after=~0U;
+    ULONG reason=MtsPhyUnsafeBaseline, scratch, raw=0, issued=0, bmsr=0;
+    if (TxRead(mapped,4)!=0xb18U || !TxInheritedIdle(mapped,0x1018U)) goto done;
+#define RX_PHY_READ(cmd,dst) do { reason=RxMdioPhase(mapped,(cmd),&(dst),&raw,0,NULL); if(reason) goto done; } while(0)
+    RX_PHY_READ(0x4200UL,id2);
+    RX_PHY_READ(0x4300UL,id3);
+    if (id2!=0x03a2U || id3!=0x9441U) { reason=MtsPhyUnknownId; goto done; }
+    RX_PHY_READ(0x5f00UL,page);
+    RX_PHY_READ(0x4000UL,bmcr);
+    if(page || bmcr!=0x1040U) { reason=MtsPhyUnexpectedPageOrControl; goto done; }
+    RX_PHY_READ(0x01471e20UL,scratch);
+    RX_PHY_READ(0x00001ee0UL,before);
+    RX_PHY_READ(0x4100UL,bmsr);
+    RX_PHY_READ(0x4100UL,bmsr);
+    if(!bmsr || bmsr>=0xffffU) { reason=MtsPhyInvalidStatus; goto done; }
+    if (before!=0 && before!=0x10U) { reason=MtsPhyUnexpectedMmd; goto done; }
+    if (before==0x10U) {
+        RX_PHY_READ(0x01471e20UL,scratch);
+        if(!TxInheritedIdle(mapped,0x1018U)) { reason=MtsPhyUnsafeBaseline; goto done; }
+        reason=RxMdioPhase(mapped,0x00001e60UL,&scratch,&raw,1,&issued);
+        if(reason) goto done;
+    }
+    RX_PHY_READ(0x01471e20UL,scratch);
+    RX_PHY_READ(0x00001ee0UL,after);
+    if(after) { reason=MtsPhyRestoreMismatch; goto done; }
+    // Up to 1000 nominal 1 ms sleeps, bounded like M1's carrier wait.
+    for(ULONG i=0;i<1000 && !(TxRead(mapped,4)&1U);++i) {
+        if (TxRead(mapped,4)==~0U || !TxInheritedIdle(mapped,0x1018U)) {
+            reason=MtsPhyUnsafeBaseline; goto done;
+        }
+        TxWait1ms();
+    }
+    RX_PHY_READ(0x4100UL,bmsr);
+    RX_PHY_READ(0x4100UL,bmsr);
+    if(!bmsr || bmsr>=0xffffU || TxRead(mapped,4)!=0xb19U ||
+        !TxInheritedIdle(mapped,0x1018U)) reason=MtsPhyInvalidStatus;
+#undef RX_PHY_READ
+done:
+    info[0]=reason;info[1]=id2;info[2]=id3;info[3]=page;info[4]=bmcr;info[5]=before;info[6]=after;
+    return reason;
+}
+
+static int RxPlan(PVOID raw, ULONGLONG bus, RX_LAYOUT *l)
+{
+    ULONGLONG aligned, offset;
+    if (!raw || !bus || bus > 0xffffffffULL-(RX_RAW_BYTES-1U)) return 0;
+    if (bus<=RX_INHERITED+TX_RING_BYTES-1U &&
+        bus+RX_RAW_BYTES-1U>=TX_INHERITED) return 0;
+    aligned=(bus+TX_RING_BYTES-1U)&~(ULONGLONG)(TX_RING_BYTES-1U);
+    offset=aligned-bus;
+    if (offset+TX_RING_BYTES+RX_POOL_BYTES>RX_RAW_BYTES ||
+        (((ULONG_PTR)raw+(ULONG_PTR)offset)&3U)) return 0;
+    l->Ring=(volatile TX_DESC *)((UCHAR *)raw+(ULONG_PTR)offset);
+    l->Pool=(UCHAR *)l->Ring+TX_RING_BYTES;
+    l->RingBus=(ULONG)aligned;
+    l->PoolBus=(ULONG)aligned+TX_RING_BYTES;
+    return 1;
+}
+
+static void RxPrepare(RX_LAYOUT *l)
+{
+    RtlZeroMemory((PVOID)l->Ring,TX_RING_BYTES);
+    RtlFillMemory(l->Pool,RX_POOL_BYTES,0xa5);
+    for (ULONG i=0;i<TX_SLOTS;++i) {
+        volatile TX_DESC *d=&l->Ring[i];
+        d->Word[1]=l->PoolBus+i*RX_BUFFER_BYTES;
+        d->Word[0]=TX_COWN|RX_BUFFER_BYTES|(i==TX_SLOTS-1U?TX_EOR:0);
+    }
+    KeMemoryBarrier();
+}
+
+/* Count actual hardware completions only. Memory selected by the trusted
+ * CPU slot index, never by a descriptor-provided address. No recycling or
+ * rearming in this experiment. */
+static ULONG RxObserve(RX_LAYOUT *l, RX_OBS *o)
+{
+    static const UCHAR marker[]="PS4-MTS-RX-01";
+    while (o->Seen<TX_SLOTS) {
+        ULONG slot=o->Seen;
+        volatile TX_DESC *d=&l->Ring[slot];
+        ULONG word=d->Word[0];
+        if (!(word&TX_COWN)) break;
+        KeMemoryBarrier();
+        if (d->Word[1]!=l->PoolBus+slot*RX_BUFFER_BYTES) return 6;
+        ++o->Seen;
+        ULONG n=word&0x7ffU;
+        if ((word&0x30000000U)!=0x30000000U || (word&RX_BAD_FLAGS) ||
+            n<14 || n>1514) { ++o->Dropped; continue; }
+        ++o->Good;
+        const UCHAR *p=l->Pool+slot*RX_BUFFER_BYTES;
+        if (n<14+sizeof(marker)-1U || p[12]!=0x88 || p[13]!=0xb6 ||
+            (p[6]&1U) || !(p[6]|p[7]|p[8]|p[9]|p[10]|p[11])) continue;
+        ULONG match=1;
+        for (ULONG j=0;j<6;++j) if(p[j]!=0xff) match=0;
+        for (ULONG j=0;j<sizeof(marker)-1U;++j)
+            if(p[14+j]!=marker[j]) match=0;
+        if (match) {
+            o->Matched=1; o->MatchSlot=slot; o->MatchLength=n; o->MatchWord0=word;
+            return 0;
+        }
+    }
+    return o->Seen==TX_SLOTS ? 8U : 9U;
+}
+
+static int RxLiveLayout(PUCHAR mapped, RX_LAYOUT *l, ULONG tx)
+{
+    return TxRead(mapped,0x54)==TX_MASK && TxRead(mapped,0x48)==l->RingBus &&
+        TxRead(mapped,0x44)==TX_INHERITED && TxRead(mapped,0x3c)==tx &&
+        TxRead(mapped,0x34)==0;
+}
+
+static ULONG RxRunOne(PUCHAR mapped, RX_LAYOUT *l, ULONG *published, RX_OBS *o)
+{
+    if (*published || !TxInheritedIdle(mapped,0x1018U)) return 1;
+    ULONG tx=TxRead(mapped,0x3c);
+    TxWrite(mapped,0x54,TX_MASK);
+    if (!TxInheritedIdle(mapped,TX_MASK)) return 2;
+    *published=1;
+    KeMemoryBarrier();
+    TxWrite(mapped,0x48,l->RingBus);
+    if (!RxLiveLayout(mapped,l,tx) || TxRead(mapped,0x38)!=0) return 3;
+    TxWrite(mapped,0x40,l->RingBus);
+    if (!RxLiveLayout(mapped,l,tx) || TxRead(mapped,0x40)!=l->RingBus ||
+        TxRead(mapped,0x38)!=0) return 3;
+    /* Ring is stopped and all descriptors CPU-owned. Publish ownership
+     * in the validated generation before enabling RX, which Linux MTS2
+     * programs with the START bit and resumes using bit 2. */
+    for (ULONG i=0;i<TX_SLOTS;++i) {
+        KeMemoryBarrier();
+        l->Ring[i].Word[0]&=~TX_COWN;
+    }
+    KeMemoryBarrier();
+    TxWrite(mapped,0x38,1);
+    ULONG ctl=TxRead(mapped,0x38);
+    if ((ctl&~8U)||!RxLiveLayout(mapped,l,tx)) return 4;
+    TxWrite(mapped,0x38,4);
+    // Bounded 1000 polls: no indefinite waits, no NDIS indication and no
+    // descriptor recycling. Ring full terminates the test.
+    for (ULONG i=0;i<1000;++i) {
+        if (!RxLiveLayout(mapped,l,tx) || TxRead(mapped,0x38)==0xffffffffU)
+            return 5;
+        ULONG result=RxObserve(l,o);
+        if (result!=9) return result;
+        TxWait1ms();
+    }
+    return 7;
+}
+
+static ULONG RxStopOne(PUCHAR mapped)
+{
+    ULONG ctl=TxRead(mapped,0x38);
+    if (ctl==0xffffffffU || TxRead(mapped,0x54)==0xffffffffU) return 1;
+    TxWrite(mapped,0x54,TX_MASK);
+    if (TxRead(mapped,0x54)!=TX_MASK) return 2;
+    TxWrite(mapped,0x38,2);
+    for (ULONG i=0;i<500;++i) {
+        ctl=TxRead(mapped,0x38);
+        if (ctl==0xffffffffU) return 3;
+        if (!ctl) {
+            ULONG tx=TxRead(mapped,0x34);
+            if (tx==0xffffffffU) return 4;
+            if (tx) {
+                TxWrite(mapped,0x34,2);
+                for (ULONG j=0;j<500;++j) {
+                    tx=TxRead(mapped,0x34);
+                    if (tx==0xffffffffU) return 4;
+                    if (!tx) break;
+                    TxWait1ms();
+                }
+            }
+            return TxRead(mapped,0x34)==0 && TxRead(mapped,0x38)==0 &&
+                TxRead(mapped,0x54)==TX_MASK ? 0U : 4U;
+        }
+        TxWait1ms();
+    }
+    return 5;
+}
+
+static ULONG RxCheckGuards(RX_LAYOUT *l, ULONG *addresses, ULONG *ringPadding, ULONG *cpuOwned)
+{
+    *addresses=0; *ringPadding=1; *cpuOwned=0;
+    for (ULONG i=0;i<TX_SLOTS;++i) {
+        volatile TX_DESC *d=&l->Ring[i];
+        if (d->Word[1]==l->PoolBus+i*RX_BUFFER_BYTES) ++*addresses;
+        if (d->Word[0]&TX_COWN) ++*cpuOwned;
+    }
+    for (ULONG i=TX_SLOTS*16U;i<TX_RING_BYTES;++i)
+        if (((volatile UCHAR *)l->Ring)[i]) *ringPadding=0;
+    return *addresses==TX_SLOTS && *ringPadding ? 0U : 1U;
+}
+/* End portable RX probe core. */
+
 static NTSTATUS TxSelectBar(TX_EXTENSION *e, PIO_STACK_LOCATION sp, ULONG *cfg,
                             PHYSICAL_ADDRESS *pa)
 {
@@ -408,11 +702,126 @@ static void TxQuietAfter(TX_EXTENSION *e, PUCHAR mapped, ULONG *pending, ULONG *
     }
 }
 
+/* Separate allocation for RX; the global boot claim is shared with TX.
+ * Retain after publication exactly as the proven TX experiment. */
+static TX_MEMORY RxHeld;
+static void RxProbe(PDEVICE_OBJECT fdo, PIO_STACK_LOCATION sp, NTSTATUS armStatus)
+{
+    TX_EXTENSION *e=fdo->DeviceExtension;
+    NTSTATUS status=STATUS_UNSUCCESSFUL, gate=STATUS_NOT_SUPPORTED;
+    ULONG cfg[0x90/4]={0}, state=1, link=0, hi, lo, maps=0, pub=0;
+    ULONG claimed=0, stop=~0U, pending=~0U, stable=0, addresses=0, padding=0, owned=0, guard=~0U, rawGuard=0;
+    ULONG info[7];
+    PHYSICAL_ADDRESS pa={0};
+    PUCHAR mapped=NULL;
+    RX_LAYOUT l={0};
+    RX_OBS o={0};
+    DEVICE_DESCRIPTION desc={0};
+    if (InterlockedCompareExchange(&TxPublished,1,0)!=0) goto out;
+    claimed=1;
+    state=2;
+    status=TxSelectBar(e,sp,cfg,&pa);
+    if (!NT_SUCCESS(status)) goto out;
+    gate=TxQueryGate();
+    state=3;
+    if (!NT_SUCCESS(gate)) goto out;
+    mapped=MmMapIoSpaceEx(pa,0x1000,PAGE_READWRITE|PAGE_NOCACHE);
+    state=4;
+    if (!mapped) { status=STATUS_INSUFFICIENT_RESOURCES; goto out; }
+    link=TxRead(mapped,4);
+    hi=TxRead(mapped,0x14); lo=TxRead(mapped,0x18);
+    state=5;
+    if ((link&~1U)!=0x00000b18U ||
+        TxRead(mapped,8)!=0x0f597c00U || TxRead(mapped,0x10)!=0x85U ||
+        TxRead(mapped,0x7c)!=0x017d7840U || hi==~0U || lo==~0U ||
+        ((hi>>8)&1U) || !((hi&0xffffU)|lo) ||
+        !TxInheritedIdle(mapped,0x1018U)) goto out;
+    if (link==0xb18U) {
+        if ((cfg[1]&0xffffU)!=0x0546U) goto out;
+        ULONG phy=RxRestoreCarrier(mapped,info);
+        TxLog(fdo,43,phy?STATUS_IO_DEVICE_ERROR:STATUS_SUCCESS,info,7);
+        if (phy) goto out;
+        link=TxRead(mapped,4);
+    }
+    if (link!=0xb19U) goto out;
+
+    state=6;
+    desc.Version=DEVICE_DESCRIPTION_VERSION;
+    desc.Master=TRUE;
+    desc.ScatterGather=TRUE;
+    desc.Dma32BitAddresses=TRUE;
+    desc.InterfaceType=PCIBus;
+    desc.BusNumber=0;
+    desc.MaximumLength=RX_RAW_BYTES;
+    RxHeld.Adapter=IoGetDmaAdapter(e->Pdo,&desc,&maps);
+    if (!RxHeld.Adapter || !RxHeld.Adapter->DmaOperations ||
+        !RxHeld.Adapter->DmaOperations->AllocateCommonBuffer ||
+        !RxHeld.Adapter->DmaOperations->FreeCommonBuffer ||
+        !RxHeld.Adapter->DmaOperations->PutDmaAdapter) goto out;
+    state=7;
+    RxHeld.Raw=RxHeld.Adapter->DmaOperations->AllocateCommonBuffer(
+        RxHeld.Adapter,RX_RAW_BYTES,&RxHeld.Logical,TRUE);
+    if (!RxPlan(RxHeld.Raw,(ULONGLONG)RxHeld.Logical.QuadPart,&l)) goto out;
+    RtlFillMemory(RxHeld.Raw,RX_RAW_BYTES,0xa5);
+    RxPrepare(&l);
+    if(RxCheckGuards(&l,&addresses,&padding,&owned) || owned!=TX_SLOTS) goto out;
+    state=8;
+    if (!NT_SUCCESS(TxReadConfig(e,cfg,sizeof(cfg))) || cfg[0]!=TX_ID ||
+        (cfg[1]&6U)!=6U || cfg[4]!=0xc2000004U || cfg[5] ||
+        cfg[0x88/4]==~0U || (cfg[0x88/4]&0x00200000U)) goto out;
+    gate=TxQueryGate();
+    if (!NT_SUCCESS(gate) || !TxInheritedIdle(mapped,0x1018U)) goto out;
+    ObReferenceObject(e->Pdo); RxHeld.PdoReference=e->Pdo;
+    info[0]=0; info[1]=l.RingBus; info[2]=l.PoolBus; info[3]=RX_RAW_BYTES;
+    info[4]=cfg[1]; info[5]=link; info[6]=(ULONG)gate;
+    TxLog(fdo,38,STATUS_SUCCESS,info,7);
+    state=9;
+    ULONG result=RxRunOne(mapped,&l,&pub,&o);
+    /* Stop immediately after the probe returns, including any timeout or
+     * invalid descriptor. Guard reads are observations only. */
+    if (pub) stop=RxStopOne(mapped);
+    info[0]=result; info[1]=pub; info[2]=o.Seen; info[3]=o.Good;
+    info[4]=o.Dropped; info[5]=o.Matched; info[6]=o.MatchLength;
+    TxLog(fdo,39,result?STATUS_IO_DEVICE_ERROR:STATUS_SUCCESS,info,7);
+    if (pub) {
+        if (!stop) TxQuietAfter(e,mapped,&pending,&stable);
+        info[0]=stop; info[1]=TxRead(mapped,0x34); info[2]=TxRead(mapped,0x38);
+        info[3]=pending; info[4]=stable; info[5]=TxRead(mapped,0x54); info[6]=1;
+        TxLog(fdo,40,(!stop && !pending && stable==8)?STATUS_SUCCESS:STATUS_IO_DEVICE_ERROR,info,7);
+        KeMemoryBarrier();
+        guard=RxCheckGuards(&l,&addresses,&padding,&owned);
+        UCHAR *raw=RxHeld.Raw;
+        ULONG offset=(ULONG)((UCHAR *)l.Ring-raw);
+        rawGuard=1;
+        for(ULONG i=0;i<offset;++i) if(raw[i]!=0xa5) rawGuard=0;
+        for(ULONG i=offset+TX_RING_BYTES+RX_POOL_BYTES;i<RX_RAW_BYTES;++i)
+            if(raw[i]!=0xa5) rawGuard=0;
+        info[0]=guard; info[1]=addresses; info[2]=padding; info[3]=owned;
+        info[4]=rawGuard; info[5]=o.MatchWord0; info[6]=1;
+        TxLog(fdo,41,(!guard && rawGuard)?STATUS_SUCCESS:STATUS_IO_DEVICE_ERROR,info,7);
+        // No reuse, restart, address restoration or freeing after publication.
+    }
+out:
+    info[0]=(ULONG)armStatus; info[1]=1; info[2]=state;
+    info[3]=(ULONG)status; info[4]=(ULONG)gate; info[5]=cfg[1]; info[6]=link;
+    TxLog(fdo,42,STATUS_SUCCESS,info,7);
+    if (mapped) MmUnmapIoSpace(mapped,0x1000);
+    if (claimed && !pub) {
+        if (RxHeld.Raw && RxHeld.Adapter->DmaOperations->FreeCommonBuffer)
+            RxHeld.Adapter->DmaOperations->FreeCommonBuffer(RxHeld.Adapter,RX_RAW_BYTES,RxHeld.Logical,RxHeld.Raw,TRUE);
+        if (RxHeld.PdoReference) ObDereferenceObject(RxHeld.PdoReference);
+        if (RxHeld.Adapter && RxHeld.Adapter->DmaOperations && RxHeld.Adapter->DmaOperations->PutDmaAdapter)
+            RxHeld.Adapter->DmaOperations->PutDmaAdapter(RxHeld.Adapter);
+        RtlZeroMemory(&RxHeld,sizeof(RxHeld));
+        InterlockedExchange(&TxPublished,0);
+    }
+}
+
 static void TxProbe(PDEVICE_OBJECT fdo, PIO_STACK_LOCATION sp)
 {
     TX_EXTENSION *e=fdo->DeviceExtension;
-    BOOLEAN armed=FALSE;
-    NTSTATUS armStatus=TxConsumeArm(&armed), status=STATUS_UNSUCCESSFUL, gate=STATUS_NOT_SUPPORTED;
+    ULONG mode=0;
+    NTSTATUS armStatus=TxConsumeArm(&mode), status=STATUS_UNSUCCESSFUL, gate=STATUS_NOT_SUPPORTED;
     ULONG cfg[0x90/4]={0}, state=0, link=0, hi, lo, maps=0, pub=0, polls=0;
     ULONG wasClaimed=0, stop=~0U, pending=~0U, stable=0, idle=0, frame=0, guard=~0U, rawGuard=0;
     ULONG info[7];
@@ -422,7 +831,8 @@ static void TxProbe(PDEVICE_OBJECT fdo, PIO_STACK_LOCATION sp)
     TX_LAYOUT l={0};
     DEVICE_DESCRIPTION desc={0};
 
-    if (!NT_SUCCESS(armStatus) || !armed) goto out;
+    if (NT_SUCCESS(armStatus) && mode==2) { RxProbe(fdo,sp,armStatus); return; }
+    if (!NT_SUCCESS(armStatus) || mode!=1) goto out;
     state=1;
     if (InterlockedCompareExchange(&TxPublished,1,0)!=0) goto out;
     wasClaimed=1;
@@ -506,7 +916,7 @@ static void TxProbe(PDEVICE_OBJECT fdo, PIO_STACK_LOCATION sp)
          * to firmware addresses, no interrupt unmask, no second attempt. */
     }
 out:
-    info[0]=(ULONG)armStatus; info[1]=armed; info[2]=state;
+    info[0]=(ULONG)armStatus; info[1]=(mode==1); info[2]=state;
     info[3]=(ULONG)status; info[4]=(ULONG)gate; info[5]=cfg[1]; info[6]=link;
     TxLog(fdo,33,STATUS_SUCCESS,info,7);
     if (mapped) MmUnmapIoSpace(mapped,0x1000);
