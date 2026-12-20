@@ -1,0 +1,57 @@
+; Baikal experimental TX-only diagnostic (exact CUH-2002B GBE ID).
+[Version]
+Signature="$WINDOWS NT$"
+Class=System
+ClassGuid={4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider=%Mfg%
+CatalogFile=ps4mtstxprobe.cat
+DriverVer=12/20/2026,1.0.0.12
+PnpLockdown=1
+
+[DestinationDirs]
+DefaultDestDir=13
+
+[SourceDisksNames]
+1=%DiskName%
+
+[SourceDisksFiles]
+ps4mtstxprobe.sys=1
+
+[Manufacturer]
+%Mfg%=Baikal,NTamd64.10.0
+
+[Baikal.NTamd64.10.0]
+%Description%=TxProbe,PCI\VEN_104D&DEV_90D8&SUBSYS_90DF104D&REV_00
+
+[TxProbe.NT]
+CopyFiles=TxProbe.Files
+
+[TxProbe.Files]
+ps4mtstxprobe.sys
+
+[TxProbe.NT.Services]
+AddService=ps4mtstxprobe,0x2,TxProbe.Service,TxProbe.EventLog
+
+[TxProbe.Service]
+DisplayName=%Description%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\ps4mtstxprobe.sys
+AddReg=TxProbe.Arm
+
+[TxProbe.Arm]
+; Do not arm through installation. Explicitly set this once after confirming the driver.
+HKR,Parameters,RunTxOnce,0x00010003,0
+
+[TxProbe.EventLog]
+AddReg=TxProbe.EventLog.Reg
+
+[TxProbe.EventLog.Reg]
+HKR,,EventMessageFile,0x00020000,"%%SystemRoot%%\System32\IoLogMsg.dll"
+HKR,,TypesSupported,0x00010001,7
+
+[Strings]
+Mfg="PS4 UEFI"
+DiskName="PS4 Baikal TX-only diagnostic"
+Description="PS4 Baikal TX-only diagnostic (NOT a network adapter)"
