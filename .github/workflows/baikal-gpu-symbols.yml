@@ -1,0 +1,116 @@
+name: Baikal graphics crash symbol lookup
+# Only standard Windows component timestamp, image size and relative offsets.
+# No crash dump, raw kernel memory, personal machine data or binary upload.
+on:
+  push:
+    branches: [baikal-gpu-bringup]
+    paths: ['.github/workflows/baikal-gpu-symbols.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  symbols:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - name: Resolve exact Microsoft image and matching PDB
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $src = @'
+          import pathlib, struct, urllib.request, uuid
+          root = pathlib.Path("gpu-symbols")
+          root.mkdir(exist_ok=True)
+          server = "https://msdl.microsoft.com/download/symbols"
+          def download(url, path):
+              print("Request:", url, flush=True)
+              req = urllib.request.Request(url,headers={"User-Agent":"Microsoft-Symbol-Server"})
+              with urllib.request.urlopen(req,timeout=120) as data:
+                  path.write_bytes(data.read())
+          for name,stamp,size in [
+              ("dxgmms2.sys",0xC29C590A,0x128000),
+              ("dxgkrnl.sys",0xA0F677D5,0x50D000),
+          ]:
+              try:
+                  image=root/name
+                  download(f"{server}/{name}/{stamp:08X}{size:X}/{name}",image)
+                  b=image.read_bytes()
+                  u16=lambda x:struct.unpack_from("<H",b,x)[0]
+                  u32=lambda x:struct.unpack_from("<I",b,x)[0]
+                  pe=u32(0x3c); opt=pe+24
+                  assert b[:2]==b"MZ" and b[pe:pe+4]==b"PE\0\0" and u16(opt)==0x20b
+                  assert u32(pe+8)==stamp and u32(opt+56)==size
+                  table=opt+u16(pe+20)
+                  def raw_offset(rva):
+                      for i in range(u16(pe+6)):
+                          a=table+i*40
+                          va=u32(a+12); rawsize=u32(a+16); raw=u32(a+20)
+                          if va<=rva<va+rawsize: return raw+rva-va
+                      raise ValueError("unmapped RVA")
+                  drva=u32(opt+112+6*8); dsize=u32(opt+112+6*8+4)
+                  p=raw_offset(drva)
+                  for j in range(0,dsize,28):
+                      a=p+j
+                      if u32(a+12)!=2: continue
+                      cv=u32(a+24)
+                      if b[cv:cv+4]!=b"RSDS": continue
+                      ident=uuid.UUID(bytes_le=b[cv+4:cv+20]).hex.upper()+f"{u32(cv+20):X}"
+                      pdb=b[cv+24:cv+u32(a+16)].split(b"\0",1)[0].decode("ascii").split("\\")[-1]
+                      assert pdb.lower().endswith(".pdb") and "/" not in pdb
+                      download(f"{server}/{pdb}/{ident}/{pdb}",root/pdb)
+                      print("Verified image",name,hex(stamp),hex(size),"PDB",pdb,ident)
+                      break
+                  else: raise ValueError("No RSDS debug entry")
+              except Exception as e:
+                  print("Module unavailable:",name,type(e).__name__,e,flush=True)
+                  continue
+          '@
+          $src | Set-Content -Encoding utf8 "$env:RUNNER_TEMP\gpu-symbols.py"
+          python "$env:RUNNER_TEMP\gpu-symbols.py"
+          if ($LASTEXITCODE -ne 0) { throw 'Symbol fetch script failed' }
+
+      - name: Resolve relative addresses using DbgHelp
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Add-Type -TypeDefinition @'
+          using System;
+          using System.IO;
+          using System.Runtime.InteropServices;
+          public static class GpuSymbols {
+              [DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+              [DllImport("dbghelp.dll",CharSet=CharSet.Ansi,SetLastError=true)] static extern bool SymInitialize(IntPtr proc,string path,bool invade);
+              [DllImport("dbghelp.dll",SetLastError=true)] static extern bool SymCleanup(IntPtr proc);
+              [DllImport("dbghelp.dll")] static extern uint SymSetOptions(uint options);
+              [DllImport("dbghelp.dll",CharSet=CharSet.Ansi,SetLastError=true)] static extern ulong SymLoadModuleEx(IntPtr proc,IntPtr file,string image,string name,ulong address,uint size,IntPtr data,uint flags);
+              [DllImport("dbghelp.dll",SetLastError=true)] static extern bool SymFromAddr(IntPtr proc,ulong address,out ulong delta,IntPtr info);
+              public static void Resolve(string path,uint size,uint[] offsets) {
+                  if (!File.Exists(path)) { Console.WriteLine("Missing image: "+path); return; }
+                  IntPtr proc=GetCurrentProcess();
+                  SymSetOptions(0x00000602);
+                  if (!SymInitialize(proc,Path.GetDirectoryName(path),false)) throw new Exception("SymInitialize: "+Marshal.GetLastWin32Error());
+                  try {
+                      ulong b=SymLoadModuleEx(proc,IntPtr.Zero,path,null,0x10000000,size,IntPtr.Zero,0);
+                      if (b==0) { Console.WriteLine("SymLoadModuleEx: "+Marshal.GetLastWin32Error()); return; }
+                      IntPtr info=Marshal.AllocHGlobal(88+2048);
+                      try {
+                          foreach (uint rva in offsets) {
+                              for(int k=0;k<88+2048;k++) Marshal.WriteByte(info,k,0);
+                              Marshal.WriteInt32(info,0,88);
+                              Marshal.WriteInt32(info,80,2048);
+                              ulong delta;
+                              if (SymFromAddr(proc,b+rva,out delta,info)) {
+                                  string name=Marshal.PtrToStringAnsi(IntPtr.Add(info,84));
+                                  Console.WriteLine("{0}+0x{1:X}: {2}+0x{3:X}",Path.GetFileName(path),rva,name,delta);
+                              } else Console.WriteLine("{0}+0x{1:X}: unresolved ({2})",Path.GetFileName(path),rva,Marshal.GetLastWin32Error());
+                          }
+                      } finally { Marshal.FreeHGlobal(info); }
+                  } finally { SymCleanup(proc); }
+              }
+          }
+          '@
+          $dir=Join-Path $PWD 'gpu-symbols'
+          [GpuSymbols]::Resolve((Join-Path $dir 'dxgmms2.sys'),0x128000,[uint32[]]@(0xf3b2d,0x10c941,0x9eba2,0xb40f0,0xcb134,0x3a531,0x117acf,0x42d61,0xcd531))
+          [GpuSymbols]::Resolve((Join-Path $dir 'dxgkrnl.sys'),0x50d000,[uint32[]]@(0x2b89a1,0x4bda6,0x19175a,0x67d6c,0x223f6,0x425e99,0x29b40))
