@@ -553,3 +553,42 @@ the M7 baseline and M8 results, preferably wired peer iperf3. Capture
 the new collector report. Only install after full cold shutdown from
 M7, with the same M7 install/arm/install sequence but both drivers at
 1.0.0.16. M7 ABI v1 and M8 ABI v2 intentionally refuse to mix.
+
+
+### M8 physical hardware acceptance (2026-12-21 AEDT)
+
+**Known-good experimental baseline:** source `d6411d6903f579db07708cca9d5898bb227583e4`,
+CI run [50651933124](https://github.com/Beast9265/PS4-EDK2/actions/runs/50651933124),
+artifact [17376453292](https://github.com/Beast9265/PS4-EDK2/actions/runs/50651933124/artifacts/17376453292).
+Test on CUH-2002B Baikal, Windows 11, owner 1.0.0.16, glue 1.0.0.2.
+Operator reported "1gbps now" versus approximately 130 Mbps with M7.
+Exact speed-test result, test direction and methodology were not supplied;
+this is a user-reported performance milestone, not a certified line-rate
+bidirectional benchmark.
+
+Report collected 03:53:31 AEDT, current M8 owner start 03:51:31:
+- PCI glue, hardware owner and NDIS root device all started, problem code 0.
+- NDIS initialization stage 47 status 0; Ethernet Up at 1 Gbps,
+  valid DHCP IPv4 lease and IPv6 address.
+- 1,229,740,128 received bytes / 813,866 indicated frames;
+  7,414,585 transmitted bytes / 107,469 frames.
+- NDIS RX/TX packet error and discard counters all zero.
+- Latest stage 45: active 1, fault 0, 98,647 TX submitted and
+  98,647 completed, 751,875 RX good, 0 RX descriptor drops.
+  These are earlier milestone snapshots, not the final interface counters.
+- Latest stage 49: 131,072 exchanges, 37,830 TX batches, 38,581 RX
+  batches, TX high water 32, RX high water 32, 16,381 full RX budgets.
+  Hardware batching was exercised; full 128-outstanding limit was not
+  demonstrated on this run.
+- No stage 46 terminal event after current M8 start. The older M7
+  shutdown at 03:44:40 logged reason 11 (expected shutdown notification),
+  submitted/completed 153,986 and 0 RX drops; this is NOT proof of drain.
+  The subsequent unarmed frontend initialization failure before M8
+  activation is expected by the explicit opt-in design.
+
+Keep this artifact for rollback. Do not infer measured gigabit upload
+from these largely receive-heavy counters. Next qualification: wired
+bidirectional throughput, extended duration under load, CPU usage and
+shutdown/power state safety. DMA containment (IVRS/functional reset)
+remains unproven; do not enable automatic live initialization, free
+published DMA, or test sleep/hibernate simply because throughput passed.
