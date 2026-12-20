@@ -47,8 +47,8 @@ typedef struct { ULONG Count; CM_PARTIAL_RESOURCE_DESCRIPTOR PartialDescriptors[
 #define NDIS_ERROR_CODE_RESOURCE_CONFLICT 10
 #define NDIS_ERROR_CODE_UNSUPPORTED_CONFIGURATION 11
 static ULONG regs[1024], pci[64];
-static unsigned reads, maps, unmaps, fail_off, map_mode, stage_count[27], lastissues, lastBarHigh, lastBarValid;
-static ULONG phy_log[4][7], dma_log[5][7], lifecycle_log[4][7];
+static unsigned reads, maps, unmaps, fail_off, map_mode, stage_count[31], lastissues, lastBarHigh, lastBarValid;
+static ULONG phy_log[4][7], dma_log[5][7], lifecycle_log[4][7], packet_log[7], stop_log[7];
 static unsigned dma_mode, dma_registered, dma_deregistered, dma_alloc_calls, dma_allocated, dma_freed;
 static ULONG dma_corrupt_mode;
 static ULONG dma_lengths[4]; static ULONGLONG dma_raw[4];
@@ -63,6 +63,7 @@ static void KeMemoryBarrier(void) {
 static ULONG phy_values[14], smi_expected[]={0x4200,0x4300,0x5f00,0x4000,0x01471e20,0x1ee0,0x4100,0x4100,0x01471e20,0x1e60,0x01471e20,0x1ee0,0x4100,0x4100};
 static unsigned smi_writes, smi_calls, smi_mode, smi_reads, sleeps, test_irql;
 static unsigned data_writes, link_waits, link_delay, post_index, fail_write;
+static unsigned stop_test, stop_writes, stop_failure;
 #define PASSIVE_LEVEL 0
 static unsigned KeGetCurrentIrql(void) { return test_irql; }
 static ULONGLONG expectedPa;
@@ -90,7 +91,19 @@ static ULONG READ_REGISTER_ULONG(volatile ULONG *p) {
     return *p;
 }
 static void WRITE_REGISTER_ULONG(volatile ULONG *p, ULONG value) {
-    /* Any non-SMI write or non-allowlisted command fails the test. */
+    if (stop_test && p != regs) {
+        ++stop_writes;
+        if (p==regs+0x54/4) {
+            assert(value==0x007ffffa || value==0x1018);
+            *p=value;
+        } else {
+            assert((p==regs+0x34/4 || p==regs+0x38/4) && value==2);
+            *p=(stop_failure==1 && p==regs+0x34/4) ? 2 : 0;
+            if(stop_failure==2 && p==regs+0x38/4) regs[0x3c/4]+=16;
+        }
+        return;
+    }
+    /* Any other non-SMI write or non-allowlisted command fails the test. */
     assert(p==regs); ++smi_writes;
     if (value==0x8000) {
         assert((smi_writes&1)==1);
@@ -159,8 +172,8 @@ static void NdisWriteErrorLogEntry(NDIS_HANDLE h, int err, ULONG n, ...) {
     (void)h; (void)err; va_list v; va_start(v,n);
     /* Marker has type unsigned long in the host test, Windows ULONG on target. */
     assert(va_arg(v,unsigned long)==0x4d545330UL); ULONG stage=va_arg(v,ULONG);
-    assert(stage>=1 && stage<=26); ++stage_count[stage];
-    const unsigned expected[]={0,3,3,8,4,7,8,7,5,7,0,0,0,9,9,9,9,9,9,9,9,9,9,9,9,9,9}; assert(n==expected[stage]);
+    assert(stage>=1 && stage<=30); ++stage_count[stage];
+    const unsigned expected[]={0,3,3,8,4,7,8,7,5,7,0,0,0,9,9,9,9,9,9,9,9,9,9,9,9,9,9,0,9,9,9}; assert(n==expected[stage]);
     for (ULONG i=2;i<n;i++) {
         ULONG x=va_arg(v,ULONG);
         if(stage==8 && i==4) lastissues=x;
@@ -168,7 +181,9 @@ static void NdisWriteErrorLogEntry(NDIS_HANDLE h, int err, ULONG n, ...) {
         if(stage==9 && i==6) lastBarValid=x;
         if(stage>=14 && stage<=17) phy_log[stage-14][i-2]=x;
         if(stage>=18 && stage<=22) dma_log[stage-18][i-2]=x;
-        if(stage>=23) lifecycle_log[stage-23][i-2]=x;
+        if(stage>=23 && stage<=26) lifecycle_log[stage-23][i-2]=x;
+        if(stage==29) packet_log[i-2]=x;
+        if(stage==30) stop_log[i-2]=x;
     }
     va_end(v);
 }
@@ -252,6 +267,8 @@ typedef struct {
 static unsigned lm, ln, lpool, lmem, lspin, alloc_calls, fail_mem, fail_mdl, fail_nbl, fail_buf, fail_attr, fail_pool, reset_queries;
 static int ValidEther(const UCHAR *a) {return !(a[0]&1) && (a[0]|a[1]|a[2]|a[3]|a[4]|a[5]);}
 static void MtsResetInterfaceProbe(NDIS_HANDLE h) {(void)h; ++reset_queries;}
+#define NT_SUCCESS(x) ((x)==0)
+static NDIS_STATUS MtsGlueQuery(NDIS_HANDLE h) {(void)h; return 3;}
 static void *NdisAllocateMemoryWithTagPriority(NDIS_HANDLE h,ULONG n,ULONG tag,ULONG pri) {
     (void)h;(void)tag;(void)pri; if(++alloc_calls==fail_mem) return NULL;
     ++lmem; return calloc(1,n);
@@ -284,11 +301,12 @@ static NDIS_STATUS NdisMSetMiniportAttributes(NDIS_HANDLE h,PNDIS_MINIPORT_ADAPT
 static void NdisFreeSpinLock(ULONG *p) {(void)p; ++lspin;}
 '''
 cases = r'''static NDIS_RESOURCE_LIST r;
-#define MtsProbe(h,r) MtsProbeEx(h,r,NULL,NULL)
+#define MtsProbe(h,r) MtsProbeEx(h,r,NULL,NULL,0)
 static void setup(void) {
     memset(pci,0,sizeof pci); memset(regs,0,sizeof regs); memset(stage_count,0,sizeof stage_count);
     maps=unmaps=reads=map_mode=lastissues=lastBarHigh=lastBarValid=0; fail_off=~0U;
     smi_writes=smi_calls=smi_mode=smi_reads=sleeps=test_irql=0;
+    stop_test=stop_writes=stop_failure=0;
     data_writes=link_waits=post_index=fail_write=0; link_delay=1;
     memset(phy_log,0,sizeof phy_log); memset(dma_log,0,sizeof dma_log);
     dma_mode=dma_registered=dma_deregistered=dma_alloc_calls=dma_allocated=dma_freed=dma_corrupt_mode=0;
@@ -431,14 +449,14 @@ int main(void) {
     /* M3a: retain only a completely verified unpublished generation.
      * Halt/failure cleanup must free every extent and deregister exactly once. */
     MTS_DMA_STATE held = {0}; UCHAR mac[6]={0};
-    dma_setup(12); assert(MtsProbeEx(NULL,&r,&held,mac)==0 &&
+    dma_setup(12); assert(MtsProbeEx(NULL,&r,&held,mac,0)==0 &&
         dma_log[0][0]==0 && dma_allocated==4 && dma_freed==0 && !dma_deregistered && held.Dma && unmaps==1);
     assert(mac[0]==2 && mac[1]==1 && mac[2]==2 && mac[3]==3 && mac[4]==4 && mac[5]==5);
     assert(MtsFreeUnpublishedDma(NULL,held.Extent,held.Dma)==4 && dma_freed==4 && dma_deregistered==1);
     held=(MTS_DMA_STATE){0}; dma_setup(4);
-    assert(MtsProbeEx(NULL,&r,&held,mac)==3 && !held.Dma && dma_freed==2 && dma_deregistered==1);
+    assert(MtsProbeEx(NULL,&r,&held,mac,0)==3 && !held.Dma && dma_freed==2 && dma_deregistered==1);
     held=(MTS_DMA_STATE){0}; dma_setup(1); dma_corrupt_mode=2;
-    assert(MtsProbeEx(NULL,&r,&held,mac)==3 && !held.Dma && dma_freed==4 && dma_deregistered==1);
+    assert(MtsProbeEx(NULL,&r,&held,mac,0)==3 && !held.Dma && dma_freed==4 && dma_deregistered==1);
     /* Actual storage start/cleanup tested against mock NDIS APIs.
      * No fake hardware actions, all buffers private. */
     for (unsigned mode=0;mode<8;mode++) {
@@ -458,6 +476,8 @@ int main(void) {
             assert(st==0 && a->Paused && lm==256 && ln==256 && lpool==1 &&
                 lifecycle_log[1][1]==256 && lifecycle_log[1][2]==256 && lifecycle_log[1][3]==256 &&
                 dma_freed==0 && a->MtsDma->Dma);
+            assert(packet_log[0]==0 && packet_log[1]==257 && packet_log[2]==257 &&
+                packet_log[3]==128 && packet_log[4]==128 && packet_log[5]==1 && packet_log[6]==1);
             MtsLogLifecycle(a,2); assert(lifecycle_log[2][0]==2);
         } else assert(st!=0);
         MtsFreeAdapter(a);
@@ -466,7 +486,29 @@ int main(void) {
         if(mode==0) assert(lifecycle_log[3][0]==256 && lifecycle_log[3][1]==256 &&
             lifecycle_log[3][2]==4 && lifecycle_log[3][3]==1);
     }
-    puts("MTS probe tests: M0-M3a passed");
+    /* Exact mask/stop writes; timeout and changed pointer refuse. */
+    dma_setup(1); stop_test=1;
+    regs[0x3c/4]=0x10000fa0; regs[0x40/4]=0x10004150;
+    assert(MtsIdleStopProbe(NULL,(PUCHAR)regs,0x10000000,0x10004000)==0 &&
+        stop_writes==4 && stop_log[4]==0x1018 && stop_log[5]==1 && stop_log[6]==1);
+    dma_setup(1); stop_test=1; stop_failure=1;
+    regs[0x3c/4]=0x10000fa0; regs[0x40/4]=0x10004150;
+    assert(MtsIdleStopProbe(NULL,(PUCHAR)regs,0x10000000,0x10004000)==3 &&
+        stop_writes==2 && sleeps==100 && regs[0x54/4]==0x007ffffa);
+    dma_setup(1); stop_test=1; stop_failure=2;
+    regs[0x3c/4]=0x10000fa0; regs[0x40/4]=0x10004150;
+    assert(MtsIdleStopProbe(NULL,(PUCHAR)regs,0x10000000,0x10004000)==5 && stop_writes==3);
+    dma_setup(1); stop_test=1;
+    assert(MtsIdleStopProbe(NULL,(PUCHAR)regs,0x10000000,0x10004000)==1 && !stop_writes);
+    /* Faults cannot access an RX DMA address chosen by descriptor contents. */
+    held=(MTS_DMA_STATE){0}; dma_setup(12);
+    assert(MtsProbeEx(NULL,&r,&held,mac,0)==0);
+    MTS_DESCRIPTOR *rdesc=(MTS_DESCRIPTOR*)MtsDmaCpu(&held.Extent[1]);
+    ULONG tail=0,len=0; UCHAR copy[60]={0};
+    rdesc->Word[0]=0xb000003c; rdesc->Word[1]=0xdeadcafe;
+    assert(MtsRxTake(held.Extent,&tail,copy,sizeof(copy),&len)==-1 && tail==0 && len==0);
+    MtsFreeUnpublishedDma(NULL,held.Extent,held.Dma);
+    puts("MTS probe tests: M0-M3b passed");
 }
 '''
 with tempfile.TemporaryDirectory(prefix="ps4-mts-probe-") as tmp:
