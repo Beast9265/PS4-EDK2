@@ -3,7 +3,7 @@
  * One kernel polling thread, bounded NBL queue, independent copied RX
  * buffers. No DMA mappings, offloads, VLAN or power-resume in M7.
  */
-#include <ntddk.h>
+#include <ntifs.h> /* ZwWaitForSingleObject thread-join declaration */
 #include <ndis.h>
 #include "../mts_net_interface.h"
 #define NET_TAG 'nTmP'
