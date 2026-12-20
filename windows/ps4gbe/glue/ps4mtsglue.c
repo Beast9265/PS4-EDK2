@@ -8,7 +8,11 @@
  * PCI/PHY/MMIO writes. This driver exposes no device interface or IOCTL.
  */
 #include <ntddk.h>
-#include <iologmsg.h>
+/* IO_ERR_DRIVER_ERROR is a standard IoLogMsg event identifier, normally
+ * supplied by ntiologc.h. Some WDK NuGet layouts omit that header. */
+#ifndef IO_ERR_DRIVER_ERROR
+#define IO_ERR_DRIVER_ERROR ((NTSTATUS)0xC0040004L)
+#endif
 
 #ifndef PCI_WHICHSPACE_CONFIG
 #define PCI_WHICHSPACE_CONFIG 0
