@@ -1,4 +1,4 @@
-# Read-only Windows PnP/NDIS diagnostics for Baikal MTS M0-M2b.
+# Read-only Windows PnP/NDIS diagnostics for Baikal MTS M0-M3a.
 [CmdletBinding()]
 param(
     [ValidateRange(1,168)][int]$Hours = 24,
@@ -33,6 +33,10 @@ $Fields = @{
     20 = @('Reason','TXBaseBefore','RXBaseBefore','TXBaseAfter','RXBaseAfter','TX34','RX38')
     21 = @('Reason','TXVerified','RXVerified','ZeroBytesVerified','TXRing','RXRing','RXPool')
     22 = @('Reason','CapabilityCount','PCIeOffset','PCIeHeader','DeviceCapabilities','DeviceControlStatus','InterruptFlags')
+    23 = @('QueryStatus','InterfaceSize','InterfaceVersion','SupportedResetTypes','HasResetCallback','ReferenceReleased','Reserved')
+    24 = @('InitializeStatus','MDLs','NBLs','NdisBuffersVerified','DmaRetained','NblPool','DmaPublished')
+    25 = @('Action','Paused','Halting','DmaPublished','Reserved1','Reserved2','Reserved3')
+    26 = @('MDLsFreed','NBLsFreed','DmaBuffersFreed','DmaDeregistered','DmaPublished','Reserved1','Reserved2')
 }
 function Read-HexLE32([string]$Hex, [int]$At) {
     [Convert]::ToUInt32(($Hex.Substring($At+6,2) + $Hex.Substring($At+4,2) +
@@ -44,7 +48,7 @@ function Get-MtsRecord([string]$Hex) {
     for ($i=0; $i+16 -le $Hex.Length; $i+=2) {
         if ($Hex.Substring($i,8) -ine '3053544D') { continue }
         $stage = Read-HexLE32 $Hex ($i+8)
-        if ($stage -lt 1 -or $stage -gt 22) { continue }
+        if ($stage -lt 1 -or $stage -gt 26) { continue }
         $stage = [int]$stage
         $names = $Fields[$stage]
         if ($i+16+8*$names.Count -gt $Hex.Length) { continue }
@@ -113,7 +117,7 @@ function Format-MtsRecord($Record) {
                      'overlapping allocations','overlap with inherited ring','MAC engine or ring base changed','descriptor or zero-fill readback mismatch')
         if ($why -lt $reasons.Count) { '  DMA result: {0}' -f $reasons[$why] }
         if ($Record.Stage -eq 18) {
-            '  All buffers freed={0}; no DMA addresses published.' -f ($Record.Values.Allocated -eq $Record.Values.Freed)
+            '  All buffers freed={0}; no DMA addresses published (M3a may retain until halt).' -f ($Record.Values.Allocated -eq $Record.Values.Freed)
         }
         if ($Record.Stage -eq 19 -and $Record.Values.Extent -lt 4) {
             $name = @('TX ring','RX ring','TX pool','RX pool')[$Record.Values.Extent]
@@ -136,6 +140,22 @@ function Format-MtsRecord($Record) {
             '  MSI present/enabled={0}/{1}, MSI-X present/enabled={2}/{3}' -f (($irq -band 1) -ne 0),(($irq -band 2) -ne 0),(($irq -band 4) -ne 0),(($irq -band 8) -ne 0)
         }
     }
+    if ($Record.Stage -eq 23) {
+        '  Bus reset interface query succeeded={0}, reference released={1}; no reset issued.' -f (($Record.Values.QueryStatus -eq 0) -and ($Record.Values.HasResetCallback -ne 0)),($Record.Values.ReferenceReleased -ne 0)
+        if ($Record.Values.QueryStatus -eq 0) {
+            '  Bus reset type mask: 0x{0:X8}' -f $Record.Values.SupportedResetTypes
+        }
+    }
+    if ($Record.Stage -eq 24) {
+        '  Disconnected NDIS initialization succeeded={0}, private NDIS buffers verified={1}; DMA unpublished.' -f ($Record.Values.InitializeStatus -eq 0),($Record.Values.NdisBuffersVerified -eq 256)
+    }
+    if ($Record.Stage -eq 25) {
+        $action = $Record.Values.Action
+        if ($action -ge 1 -and $action -le 3) { '  NDIS lifecycle: {0}' -f @('pause','restart','halt')[$action-1] }
+    }
+    if ($Record.Stage -eq 26) {
+        '  Halt/failure cleanup: MDLs={0}, NBLs={1}, DMA buffers={2}, deregistered={3}; no published DMA.' -f $Record.Values.MDLsFreed,$Record.Values.NBLsFreed,$Record.Values.DmaBuffersFreed,($Record.Values.DmaDeregistered -ne 0)
+    }
     if ($Record.Stage -eq 8) {
         $issues = $Record.Values.BaselineIssues
         if ($issues -eq 0) { '  Matches the Linux MAC/ring-control comparison, NOT proof of safe DMA or glue ownership.' }
@@ -152,7 +172,7 @@ if ($SelfTest) {
     $r = @(Get-MtsRecord '3053544D08000000010200000504030210000000')
     if ($r.Count -ne 1 -or $r[0].Values.BaselineIssues -ne 16) { throw 'stage 8 decode failed' }
     if (@(Get-MtsRecord '3053544D03000000').Count -ne 0) { throw 'truncated record accepted' }
-    if (@(Get-MtsRecord '3053544D1700000000000000').Count -ne 0) { throw 'unknown stage accepted' }
+    if (@(Get-MtsRecord '3053544D1B00000000000000').Count -ne 0) { throw 'unknown stage accepted' }
     $r = @(Get-MtsRecord '3053544D09000000040000C200000000000000C20000000001000000')
     if ($r.Count -ne 1 -or $r[0].Stage -ne 9 -or $r[0].Values.BAR0Low -ne 3254779908 -or $r[0].Values.DecodeValid -ne 1) { throw 'stage 9 decode failed' }
     $r = @(Get-MtsRecord '3053544D0B00000000000000000000000300000003000000500491C80000000000000000')
@@ -184,7 +204,15 @@ if ($SelfTest) {
     if (((Format-MtsRecord $r[0]) -join ' ') -notmatch 'FLR advertised=True, transactions pending=True') { throw 'stage 22 FLR status missing' }
     $r = @(Get-MtsRecord '3053544d1600000004000000010000000000000000000000ffffffffffffffff00000000')
     if (((Format-MtsRecord $r[0]) -join ' ') -match 'FLR advertised=') { throw 'invalid capability result decoded as valid' }
-    'MTS collector decode tests: 19 passed'
+    $r = @(Get-MtsRecord '3053544d1700000000000000380000000100000001000000010000000100000000000000')
+    if ($r.Count -ne 1 -or $r[0].Values.ReferenceReleased -ne 1 -or $r[0].Values.SupportedResetTypes -ne 1) { throw 'stage 23 reset decode failed' }
+    $r = @(Get-MtsRecord '3053544d1800000000000000000100000001000000010000010000000100000000000000')
+    if (((Format-MtsRecord $r[0]) -join ' ') -notmatch 'Disconnected NDIS initialization succeeded=True, private NDIS buffers verified=True') { throw 'stage 24 init decode failed' }
+    $r = @(Get-MtsRecord '3053544d1900000003000000010000000100000000000000000000000000000000000000')
+    if (((Format-MtsRecord $r[0]) -join ' ') -notmatch 'NDIS lifecycle: halt') { throw 'stage 25 lifecycle decode failed' }
+    $r = @(Get-MtsRecord '3053544d1a00000000010000000100000400000001000000000000000000000000000000')
+    if (((Format-MtsRecord $r[0]) -join ' ') -notmatch 'MDLs=256, NBLs=256, DMA buffers=4, deregistered=True') { throw 'stage 26 cleanup decode failed' }
+    'MTS collector decode tests: 23 passed'
     return
 }
 & {
