@@ -11,6 +11,7 @@ typedef struct _MTS_LIVE_OWNER {
     PUCHAR Mapped;
     UCHAR Mac[6];
     ULONG Active, Fault, Link, Published, ReportTx, ReportRx;
+    ULONG Exchanges, TxBatches, RxBatches, TxHighWater, RxHighWater, RxBudgetHits, EmptyPolls;
 } MTS_LIVE_OWNER;
 static TX_MEMORY LiveHeld;
 
@@ -187,30 +188,60 @@ static void LiveRemove(PDEVICE_OBJECT fdo)
     KeReleaseSpinLock(&e->LiveLock,irql);
     if(l) { if(l->Mapped) MmUnmapIoSpace(l->Mapped,0x1000); ExFreePoolWithTag(l,TX_TAG); }
 }
+static void LiveInfo(MTS_LIVE_OWNER *l,MTS_NET_INFO *info)
+{
+    RtlZeroMemory(info,sizeof(*info));
+    info->Version=MTS_NET_VERSION; info->Active=l->Active;
+    info->Link=l->Link; info->Fault=l->Fault;
+    info->Submitted=l->Ring.Submitted; info->Completed=l->Ring.Completed;
+    info->RxGood=l->Ring.RxGood; info->RxDropped=l->Ring.RxDropped;
+    RtlCopyMemory(info->Mac,l->Mac,6);
+}
+static void LiveReclaim(MTS_LIVE_OWNER *l)
+{
+    /* Terminate on an invalid descriptor; COWN and writeback must both
+     * agree before the prefix of the queue may be retired. */
+    for(ULONG j=0;j<MTS_NET_TX_LIMIT;++j) {
+        int n=LiveRetire(&l->Ring);
+        if(n<0) { LiveTrip(l,3,TRUE); return; }
+        if(!n) break;
+    }
+    if(LiveTimedOut(&l->Ring,KeQueryInterruptTime())) LiveTrip(l,4,TRUE);
+}
+static int LiveKick(MTS_LIVE_OWNER *l,ULONG offset)
+{
+    ULONG ctl=TxRead(l->Mapped,offset);
+    if(ctl&~8U) return 0;
+    TxWrite(l->Mapped,offset,ctl|4U);
+    return TxRead(l->Mapped,offset)!=~0U;
+}
 static NTSTATUS LiveRequest(PDEVICE_OBJECT fdo, PIRP irp, PIO_STACK_LOCATION sp,ULONG_PTR *bytes)
 {
     TX_EXTENSION *e=fdo->DeviceExtension;
     ULONG code=sp->Parameters.DeviceIoControl.IoControlCode;
     ULONG in=sp->Parameters.DeviceIoControl.InputBufferLength;
     ULONG out=sp->Parameters.DeviceIoControl.OutputBufferLength;
-    MTS_NET_FRAME *frame=irp->AssociatedIrp.SystemBuffer;
+    PVOID buffer=irp->AssociatedIrp.SystemBuffer;
     NTSTATUS status=STATUS_INVALID_DEVICE_REQUEST;
     KIRQL irql;
+    ULONG want=0;
     *bytes=0;
     if(irp->RequestorMode!=KernelMode||!sp->FileObject) return STATUS_ACCESS_DENIED;
     if(code==IOCTL_MTS_NET_INFO) {
-        if(in||out!=sizeof(MTS_NET_INFO)||!frame) return STATUS_INVALID_PARAMETER;
-    } else if(code==IOCTL_MTS_NET_TX) {
-        if(in!=sizeof(*frame)||out||!frame) return STATUS_INVALID_PARAMETER;
-    } else if(code==IOCTL_MTS_NET_RX) {
-        if(in||out!=sizeof(*frame)||!frame) return STATUS_INVALID_PARAMETER;
+        if(in||out!=sizeof(MTS_NET_INFO)||!buffer) return STATUS_INVALID_PARAMETER;
+    } else if(code==IOCTL_MTS_NET_EXCHANGE) {
+        MTS_NET_BATCH_IN *req=buffer;
+        if(!req||in<MTS_NET_IN_BYTES(0)||out!=sizeof(MTS_NET_BATCH_OUT)||
+           req->Version!=MTS_NET_VERSION||req->Count>MTS_NET_BATCH||
+           in!=MTS_NET_IN_BYTES(req->Count)) return STATUS_INVALID_PARAMETER;
+        want=req->Count;
     } else if(code==IOCTL_MTS_NET_STOP) {
         if(in||out) return STATUS_INVALID_PARAMETER;
     } else return STATUS_INVALID_DEVICE_REQUEST;
     KeAcquireSpinLock(&e->LiveLock,&irql);
     MTS_LIVE_OWNER *l=e->Live;
     if(!l) { status=STATUS_DEVICE_NOT_READY; goto done; }
-    ULONG oldFault=l->Fault;
+    ULONG oldFault=l->Fault, oldCompleted=l->Ring.Completed;
     if(l->Active) {
         if(!LiveLayout(l->Mapped,&l->Ring)) LiveTrip(l,1,TRUE);
         else {
@@ -218,57 +249,77 @@ static NTSTATUS LiveRequest(PDEVICE_OBJECT fdo, PIRP irp, PIO_STACK_LOCATION sp,
             if(link==~0U) LiveTrip(l,2,FALSE);
             else {
                 l->Link=link;
-                int n=LiveRetire(&l->Ring);
-                if(n<0) LiveTrip(l,3,TRUE);
-                else if(l->Ring.TxLength&&
-                        KeQueryInterruptTime()-l->Ring.TxStarted>10000000ULL) LiveTrip(l,4,TRUE);
+                LiveReclaim(l);
             }
         }
     }
     if(code==IOCTL_MTS_NET_INFO) {
-        MTS_NET_INFO *info=(MTS_NET_INFO *)frame;
-        RtlZeroMemory(info,sizeof(*info));
-        info->Version=MTS_NET_VERSION; info->Active=l->Active;
-        info->Link=l->Link; info->Fault=l->Fault;
-        info->Submitted=l->Ring.Submitted; info->Completed=l->Ring.Completed;
-        info->RxGood=l->Ring.RxGood; info->RxDropped=l->Ring.RxDropped;
-        RtlCopyMemory(info->Mac,l->Mac,6);
-        *bytes=sizeof(*info); status=STATUS_SUCCESS;
-    } else if(!l->Active) status=STATUS_DEVICE_NOT_READY;
-    else if(code==IOCTL_MTS_NET_STOP) {
-        LiveTrip(l,9,TRUE); status=STATUS_SUCCESS;
-    } else if(code==IOCTL_MTS_NET_TX) {
-        if(l->Link!=0xb19U) status=STATUS_DEVICE_NOT_CONNECTED;
-        else if(!LiveFrameValid(frame->Data,frame->Length)||
-                RtlCompareMemory(frame->Data+6,l->Mac,6)!=6) status=STATUS_INVALID_PARAMETER;
-        else {
-            int n=LiveSubmit(&l->Ring,frame->Data,frame->Length,KeQueryInterruptTime());
-            if(n<0) { LiveTrip(l,5,TRUE); status=STATUS_IO_DEVICE_ERROR; }
-            else if(!n) status=STATUS_DEVICE_BUSY;
-            else {
-                ULONG ctl=TxRead(l->Mapped,0x34);
-                if(ctl&~8U) { LiveTrip(l,5,TRUE); status=STATUS_IO_DEVICE_ERROR; }
-                else { TxWrite(l->Mapped,0x34,ctl|4U); status=STATUS_SUCCESS; }
+        LiveInfo(l,buffer);
+        *bytes=sizeof(MTS_NET_INFO); status=STATUS_SUCCESS;
+    } else if(code==IOCTL_MTS_NET_STOP) {
+        if(l->Active) LiveTrip(l,9,TRUE);
+        status=STATUS_SUCCESS;
+    } else {
+        MTS_NET_BATCH_IN *req=buffer;
+        MTS_NET_BATCH_OUT *reply=buffer;
+        ULONG accepted=0, examined=0, rx=0;
+        ++l->Exchanges;
+        /* Validate the entire requested batch before any publication.
+         * The sole frontend never requests more than its tracked space.
+         * No partial success on bad input. On a hardware fault, report
+         * exactly how many were published and retain the entire DMA pool. */
+        if(l->Active && l->Link==0xb19U && want &&
+           want<=MTS_NET_TX_LIMIT-l->Ring.TxCount) {
+            BOOLEAN valid=TRUE;
+            for(ULONG j=0;j<want;++j)
+                if(!LiveFrameValid(req->Frame[j].Data,req->Frame[j].Length)||
+                   RtlCompareMemory(req->Frame[j].Data+6,l->Mac,6)!=6) { valid=FALSE; break; }
+            if(valid) {
+                ULONGLONG now=KeQueryInterruptTime();
+                for(ULONG j=0;j<want;++j) {
+                    int n=LiveSubmit(&l->Ring,req->Frame[j].Data,req->Frame[j].Length,now);
+                    if(n!=1) { LiveTrip(l,5,TRUE); break; }
+                    ++accepted;
+                }
+                if(accepted) ++l->TxBatches;
+                if(l->Ring.TxCount>l->TxHighWater) l->TxHighWater=l->Ring.TxCount;
+                if(l->Active && accepted && !LiveKick(l,0x34)) LiveTrip(l,5,TRUE);
             }
         }
-    } else {
-        RtlZeroMemory(frame,sizeof(*frame));
-        int n=LiveReceive(&l->Ring,frame->Data,&frame->Length);
-        if(n<0) { LiveTrip(l,6,TRUE); status=STATUS_IO_DEVICE_ERROR; }
-        else {
-            ULONG ctl=TxRead(l->Mapped,0x38);
-            if(ctl&~8U) { LiveTrip(l,6,TRUE); status=STATUS_IO_DEVICE_ERROR; goto report; }
-            TxWrite(l->Mapped,0x38,ctl|4U);
-            if(n) { *bytes=sizeof(*frame); status=STATUS_SUCCESS; }
-            else status=STATUS_NO_MORE_ENTRIES;
+        /* The input and output alias in a METHOD_BUFFERED request.
+         * All input is consumed at this point, and only populated output
+         * bytes are returned. Each returned frame's unused tail is zero. */
+        if(l->Active && l->Link==0xb19U) {
+            while(examined<MTS_NET_BATCH) {
+                MTS_NET_FRAME *f=&reply->Frame[rx];
+                RtlZeroMemory(f,sizeof(*f));
+                int n=LiveReceive(&l->Ring,f->Data,&f->Length);
+                if(n<0) { LiveTrip(l,6,TRUE); break; }
+                if(!n) break;
+                ++examined;
+                if(n==1) ++rx;
+            }
+            if(l->Active && !LiveKick(l,0x38)) LiveTrip(l,6,TRUE);
+            if(rx) ++l->RxBatches;
+            if(rx>l->RxHighWater) l->RxHighWater=rx;
+            if(examined==MTS_NET_BATCH) ++l->RxBudgetHits;
+        }
+        if(l->Active && accepted) LiveReclaim(l);
+        if(!accepted&&!examined&&oldCompleted==l->Ring.Completed) ++l->EmptyPolls;
+        LiveInfo(l,&reply->Info);
+        reply->Accepted=accepted; reply->Examined=examined; reply->RxCount=rx;
+        *bytes=MTS_NET_OUT_BYTES(rx); status=STATUS_SUCCESS;
+        if(l->Exchanges && !(l->Exchanges&(l->Exchanges-1U))) {
+            ULONG v[7]={l->Exchanges,l->TxBatches,l->RxBatches,l->TxHighWater,
+                        l->RxHighWater,l->RxBudgetHits,l->EmptyPolls};
+            TxLog(fdo,49,STATUS_SUCCESS,v,7);
         }
     }
-report:
     if(l->Fault!=oldFault) LiveReport(fdo,l,46);
-    if((l->Ring.Completed!=l->ReportTx &&
-        (l->Ring.Completed && !(l->Ring.Completed&(l->Ring.Completed-1U))))||
-       (l->Ring.RxGood!=l->ReportRx &&
-        (l->Ring.RxGood && !(l->Ring.RxGood&(l->Ring.RxGood-1U))))) {
+    /* Batch completions can skip an exact power of two; report at
+     * doubling thresholds instead. */
+    if((l->Ring.Completed && (!l->ReportTx || l->Ring.Completed-l->ReportTx>=l->ReportTx))||
+       (l->Ring.RxGood && (!l->ReportRx || l->Ring.RxGood-l->ReportRx>=l->ReportRx))) {
         LiveReport(fdo,l,45);
         l->ReportTx=l->Ring.Completed; l->ReportRx=l->Ring.RxGood;
     }
