@@ -2581,8 +2581,77 @@ static NDIS_STATUS MiniportInitialize(NDIS_HANDLE AdapterHandle, NDIS_HANDLE Dri
         goto fail;
 
     // which southbridge (Aeolia needs extra setup)
-    NdisMGetBusData(AdapterHandle, PCI_WHICHSPACE_CONFIG, 0, &devven, sizeof(devven));
+    if (NdisMGetBusData(AdapterHandle, PCI_WHICHSPACE_CONFIG, 0, &devven,
+                        sizeof(devven)) != sizeof(devven) ||
+        (devven & 0xFFFFU) != 0x104DU ||
+        ((devven >> 16) != 0x90C9U && (devven >> 16) != 0x909EU &&
+         (devven >> 16) != 0x90D8U)) {
+        st = NDIS_STATUS_ADAPTER_NOT_FOUND;
+        goto fail;
+    }
     A->DeviceId = (u16)(devven >> 16);
+
+
+    /* Baikal MTS M0: read-only hardware baseline. */
+    if (devven == 0x90D8104DUL) {
+        ULONG bar0 = 0;
+        ULONG count = res ? res->Count : 0;
+        ULONG n;
+        PVOID mapped = NULL;
+
+        /* Never expose an MTS mapping through A->Regs: the legacy fail
+         * path writes a Yukon reset register whenever A->Regs is set. */
+        st = NDIS_STATUS_RESOURCE_CONFLICT;
+        if (NdisMGetBusData(AdapterHandle, PCI_WHICHSPACE_CONFIG, 0x10,
+                           &bar0, sizeof(bar0)) != sizeof(bar0) ||
+            (bar0 & 0x7U) != 0 || !res) {
+            NdisWriteErrorLogEntry(AdapterHandle,
+                NDIS_ERROR_CODE_UNSUPPORTED_CONFIGURATION, 3,
+                (ULONG)0x4D545330, (ULONG)1, bar0);
+            goto fail;
+        }
+        for (n = 0; n < count; ++n) {
+            PCM_PARTIAL_RESOURCE_DESCRIPTOR d = &res->PartialDescriptors[n];
+            if (d->Type != CmResourceTypeMemory ||
+                d->u.Memory.Start.QuadPart != (LONGLONG)(bar0 & ~0xFU) ||
+                d->u.Memory.Length != 0x1000)
+                continue;
+            st = NdisMMapIoSpace(&mapped, AdapterHandle,
+                                d->u.Memory.Start, d->u.Memory.Length);
+            if (st != NDIS_STATUS_SUCCESS) {
+                NdisWriteErrorLogEntry(AdapterHandle,
+                    NDIS_ERROR_CODE_RESOURCE_CONFLICT, 3,
+                    (ULONG)0x4D545330, (ULONG)2, (ULONG)st);
+                goto fail;
+            }
+            if (!mapped) {
+                st = NDIS_STATUS_RESOURCES;
+                goto fail;
+            }
+            {
+                PUCHAR b = (PUCHAR)mapped;
+                ULONG mac04 = READ_REGISTER_ULONG((volatile ULONG *)(b + 0x04));
+                ULONG mac08 = READ_REGISTER_ULONG((volatile ULONG *)(b + 0x08));
+                ULONG arl10 = READ_REGISTER_ULONG((volatile ULONG *)(b + 0x10));
+                ULONG tx34 = READ_REGISTER_ULONG((volatile ULONG *)(b + 0x34));
+                ULONG rx38 = READ_REGISTER_ULONG((volatile ULONG *)(b + 0x38));
+                ULONG mask54 = READ_REGISTER_ULONG((volatile ULONG *)(b + 0x54));
+                /* Diagnostic marker, stage 3, then offsets in the order above.
+                 * Deliberate failed start: there is no NDIS data path yet. */
+                NdisWriteErrorLogEntry(AdapterHandle,
+                    NDIS_ERROR_CODE_UNSUPPORTED_CONFIGURATION, 8,
+                    (ULONG)0x4D545330, (ULONG)3,
+                    mac04, mac08, arl10, tx34, rx38, mask54);
+            }
+            NdisMUnmapIoSpace(AdapterHandle, mapped, d->u.Memory.Length);
+            st = NDIS_STATUS_NOT_SUPPORTED;
+            goto fail;
+        }
+        NdisWriteErrorLogEntry(AdapterHandle,
+            NDIS_ERROR_CODE_RESOURCE_CONFLICT, 4,
+            (ULONG)0x4D545330, (ULONG)4, bar0, count);
+        goto fail;
+    }
 
     // BAR0: the memory resource at the address in the BAR (not just the
     // first one: the expansion ROM may be listed too)
