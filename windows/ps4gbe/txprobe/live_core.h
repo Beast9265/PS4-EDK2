@@ -4,9 +4,10 @@
  * owner's spin lock. No OS DMA buffers are exposed to NDIS. */
 typedef struct {
     RX_LAYOUT Tx, Rx;
-    ULONG TxSlot, RxSlot, TxLength;
+    ULONG TxHead, TxTail, TxCount, RxSlot;
+    ULONG TxLength[TX_SLOTS];
     ULONG Submitted, Completed, RxGood, RxDropped;
-    ULONGLONG TxStarted;
+    ULONGLONG TxStarted[TX_SLOTS];
 } LIVE_RING;
 
 static ULONG LiveNext(ULONG slot) { return (slot+1U)%TX_SLOTS; }
@@ -35,32 +36,44 @@ static int LiveLayout(PUCHAR m,const LIVE_RING *l)
         !(TxRead(m,0x34)&~8U) && !(TxRead(m,0x38)&~8U);
 }
 /* Returns 0 idle/in flight, 1 completed, -1 corrupt. Timeout checked by caller. */
+static int LiveLedgerValid(const LIVE_RING *l)
+{
+    return l->TxHead<TX_SLOTS && l->TxTail<TX_SLOTS &&
+        l->TxCount<=MTS_NET_TX_LIMIT &&
+        (l->Submitted-l->Completed)==l->TxCount &&
+        ((l->TxTail+l->TxCount)%TX_SLOTS)==l->TxHead;
+}
 static int LiveRetire(LIVE_RING *l)
 {
-    if (!l->TxLength) return 0;
-    ULONG i=l->TxSlot;
+    if(!LiveLedgerValid(l)) return -1;
+    if(!l->TxCount) return 0;
+    ULONG i=l->TxTail;
+    if(l->TxLength[i]<60U||l->TxLength[i]>1514U) return -1;
     volatile TX_DESC *d=&l->Tx.Ring[i];
     ULONG w=d->Word[0], eor=i==TX_SLOTS-1U?TX_EOR:0;
     if (!(w&TX_COWN)) return 0;
     KeMemoryBarrier();
     if (d->Word[1]!=l->Tx.PoolBus+i*RX_BUFFER_BYTES ||
-        (w&0x7ffU)!=l->TxLength || (w&TX_EOR)!=eor) return -1;
+        (w&0x7ffU)!=l->TxLength[i] || (w&TX_EOR)!=eor) return -1;
     if (d->Word[2]>=TX_SENTINEL) return 0;
     d->Word[1]=d->Word[3]=0;
     d->Word[2]=TX_SENTINEL;
     d->Word[0]=TX_COWN|eor;
-    l->TxLength=0;
-    l->TxSlot=LiveNext(i);
+    l->TxLength[i]=0;
+    l->TxStarted[i]=0;
+    l->TxTail=LiveNext(i);
+    --l->TxCount;
     ++l->Completed;
     return 1;
 }
 static int LiveSubmit(LIVE_RING *l,const UCHAR *frame,ULONG n,ULONGLONG now)
 {
-    if (l->TxLength) return 0;
+    if(!LiveLedgerValid(l)) return -1;
+    if(l->TxCount==MTS_NET_TX_LIMIT) return 0;
     if (!LiveFrameValid(frame,n)) return -2;
-    ULONG i=l->TxSlot,eor=i==TX_SLOTS-1U?TX_EOR:0;
+    ULONG i=l->TxHead,eor=i==TX_SLOTS-1U?TX_EOR:0;
     volatile TX_DESC *d=&l->Tx.Ring[i];
-    if (d->Word[0]!=(TX_COWN|eor)||d->Word[1]||
+    if (l->TxLength[i]||d->Word[0]!=(TX_COWN|eor)||d->Word[1]||
         d->Word[2]!=TX_SENTINEL||d->Word[3]) return -1;
     ULONG bytes=n<60U?60U:n;
     UCHAR *p=l->Tx.Pool+i*RX_BUFFER_BYTES;
@@ -69,13 +82,19 @@ static int LiveSubmit(LIVE_RING *l,const UCHAR *frame,ULONG n,ULONGLONG now)
     d->Word[1]=l->Tx.PoolBus+i*RX_BUFFER_BYTES;
     d->Word[2]=d->Word[3]=0;
     d->Word[0]=TX_COWN|eor|0x30000000U|bytes;
-    l->TxLength=bytes;
-    l->TxStarted=now;
+    l->TxLength[i]=bytes;
+    l->TxStarted[i]=now;
+    l->TxHead=LiveNext(i);
+    ++l->TxCount;
     ++l->Submitted;
     KeMemoryBarrier();
     d->Word[0]=eor|0x30000000U|bytes;
     KeMemoryBarrier();
     return 1;
+}
+static int LiveTimedOut(const LIVE_RING *l,ULONGLONG now)
+{
+    return l->TxCount && now-l->TxStarted[l->TxTail]>10000000ULL;
 }
 /* 0 empty, 1 packet, 2 dropped + recycled, -1 corrupt (no recycle). */
 static int LiveReceive(LIVE_RING *l,UCHAR *copy,ULONG *length)
@@ -103,3 +122,4 @@ static int LiveReceive(LIVE_RING *l,UCHAR *copy,ULONG *length)
     l->RxSlot=LiveNext(i);
     return result;
 }
+
