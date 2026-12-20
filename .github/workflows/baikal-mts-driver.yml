@@ -56,7 +56,7 @@ jobs:
           [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path ./windows/ps4gbe/txprobe/Arm-RxOnce.ps1).Path,[ref]$tokens,[ref]$parseErrors) | Out-Null
           if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
 
-          foreach ($script in './windows/ps4gbe/txprobe/Arm-Live.ps1','./windows/ps4gbe/net/install.ps1') {
+          foreach ($script in './windows/ps4gbe/txprobe/Arm-Live.ps1','./windows/ps4gbe/net/install.ps1','./windows/ps4gbe/net/Measure-Stop.ps1') {
               [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $script).Path,[ref]$tokens,[ref]$parseErrors) | Out-Null
               if ($parseErrors.Count) { throw ($parseErrors | Out-String) }
           }
@@ -134,7 +134,7 @@ jobs:
           Copy-Item windows/ps4gbe/glue/out/ps4mtsglue.pdb "$dest/symbols/"
           Copy-Item windows/ps4gbe/txprobe/out/ps4mtstxprobe.sys, windows/ps4gbe/txprobe/ps4mtstxprobe.inf, windows/ps4gbe/txprobe/install.ps1, windows/ps4gbe/txprobe/install.cmd, windows/ps4gbe/txprobe/Arm-TxOnce.ps1, windows/ps4gbe/txprobe/Arm-RxOnce.ps1, windows/ps4gbe/txprobe/Arm-Live.ps1 "$dest/ps4mtstxprobe/"
           Copy-Item windows/ps4gbe/txprobe/out/ps4mtstxprobe.pdb "$dest/symbols/"
-          Copy-Item windows/ps4gbe/net/out/ps4mtsnet.sys, windows/ps4gbe/net/ps4mtsnet.inf, windows/ps4gbe/net/install.ps1, windows/ps4gbe/net/install.cmd "$dest/ps4mtsnet/"
+          Copy-Item windows/ps4gbe/net/out/ps4mtsnet.sys, windows/ps4gbe/net/ps4mtsnet.inf, windows/ps4gbe/net/install.ps1, windows/ps4gbe/net/install.cmd, windows/ps4gbe/net/Measure-Stop.ps1 "$dest/ps4mtsnet/"
           Copy-Item windows/ps4gbe/net/out/ps4mtsnet.pdb "$dest/symbols/"
           Copy-Item windows/ps4gbe/Collect-MtsProbe.ps1, windows/ps4gbe/MTS-DEVELOPMENT.md "$dest/"
           @(
@@ -154,5 +154,6 @@ jobs:
           path: PS4-MTS-Ethernet-Test/
           if-no-files-found: error
           retention-days: 14
+
 
 
