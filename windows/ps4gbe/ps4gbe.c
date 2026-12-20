@@ -2593,7 +2593,9 @@ static ULONG MtsRead32(PUCHAR mapped, enum mts_register reg)
  * The mapping never reaches ADAPTER.Regs or any legacy reset/cleanup path. */
 static NDIS_STATUS MtsProbe(NDIS_HANDLE h, PNDIS_RESOURCE_LIST res)
 {
-    ULONG bar0 = 0, pciCommand = 0, pciClass = 0;
+    ULONG bar0 = 0, barHigh = 0, pciCommand = 0, pciClass = 0;
+    ULONGLONG barAddress = 0;
+    int barValid = 0;
     ULONG count = res ? res->Count : 0;
     ULONG valid = 0;
     PVOID mapped = NULL;
@@ -2611,13 +2613,35 @@ static NDIS_STATUS MtsProbe(NDIS_HANDLE h, PNDIS_RESOURCE_LIST res)
     if (NdisMGetBusData(h, PCI_WHICHSPACE_CONFIG, 0x08, &pciClass,
                         sizeof(pciClass)) == sizeof(pciClass))
         valid |= 4;
+    /* BAR0 is a PCI memory BAR, not a raw address. On the CUH-2002B
+     * the physical probe reported 0xc2000004: type 64-bit, low base
+     * 0xc2000000. Read the upper dword only for type 64; never size
+     * a BAR by writing all ones while the device is assigned. */
+    if ((valid & 1U) && !(bar0 & 1U)) {
+        ULONG type = bar0 & 6U;
+        if (type == 4U &&
+            NdisMGetBusData(h, PCI_WHICHSPACE_CONFIG, 0x14, &barHigh,
+                           sizeof(barHigh)) == sizeof(barHigh))
+            valid |= 8U;
+        if (type == 0U || (type == 4U && (valid & 8U))) {
+            barAddress = ((ULONGLONG)barHigh << 32) | (bar0 & ~0xfU);
+            barValid = barAddress != 0 &&
+                       (barAddress & (MTS_BAR_BYTES - 1U)) == 0 &&
+                       barAddress <= 0x7ffffffffffff000ULL;
+        }
+    }
     /* Stage 7: validity mask, BAR0, PCI command/status, class/revision,
-     * number of allocated resources. No config-space writes. */
+     * number of allocated resources. Bit 3 means the upper BAR read
+     * succeeded, when applicable. No config-space writes. */
     NdisWriteErrorLogEntry(h, NDIS_ERROR_CODE_UNSUPPORTED_CONFIGURATION, 7,
         MTS_DIAG_MARKER, (ULONG)7, valid, bar0, pciCommand, pciClass, count);
 
-    if ((valid & 3U) != 3U || !(pciCommand & 2U) ||
-        (bar0 & 7U) != 0 || !(bar0 & ~0xfU) || !res) {
+    /* Stage 9: raw low/high BAR, decoded full address, valid decode. */
+    NdisWriteErrorLogEntry(h, NDIS_ERROR_CODE_UNSUPPORTED_CONFIGURATION, 7,
+        MTS_DIAG_MARKER, (ULONG)9, bar0, barHigh, (ULONG)barAddress,
+        (ULONG)(barAddress >> 32), (ULONG)barValid);
+
+    if ((valid & 3U) != 3U || !(pciCommand & 2U) || !barValid || !res) {
         NdisWriteErrorLogEntry(h, NDIS_ERROR_CODE_UNSUPPORTED_CONFIGURATION, 3,
             MTS_DIAG_MARKER, (ULONG)1, bar0);
         return NDIS_STATUS_RESOURCE_CONFLICT;
@@ -2625,7 +2649,7 @@ static NDIS_STATUS MtsProbe(NDIS_HANDLE h, PNDIS_RESOURCE_LIST res)
     for (ULONG n = 0; n < count; ++n) {
         PCM_PARTIAL_RESOURCE_DESCRIPTOR d = &res->PartialDescriptors[n];
         if (d->Type != CmResourceTypeMemory ||
-            d->u.Memory.Start.QuadPart != (LONGLONG)(bar0 & ~0xfU) ||
+            (ULONGLONG)d->u.Memory.Start.QuadPart != barAddress ||
             d->u.Memory.Length != MTS_BAR_BYTES)
             continue;
         /* Ambiguous resource ownership is a hard refusal. */
