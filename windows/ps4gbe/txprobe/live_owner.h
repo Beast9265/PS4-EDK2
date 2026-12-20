@@ -169,7 +169,8 @@ static void LiveInvalidate(PDEVICE_OBJECT fdo, ULONG reason, BOOLEAN touch)
     TX_EXTENSION *e=fdo->DeviceExtension;
     KIRQL irql;
     KeAcquireSpinLock(&e->LiveLock,&irql);
-    if(e->Live&&e->Live->Active) {
+    if(e->StopInProgress) e->StopInterrupted=TRUE;
+    if(e->Live&&(e->Live->Active||e->StopInProgress)) {
         LiveTrip(e->Live,reason,touch);
         LiveReport(fdo,e->Live,46);
     }
@@ -215,6 +216,8 @@ static int LiveKick(MTS_LIVE_OWNER *l,ULONG offset)
     TxWrite(l->Mapped,offset,ctl|4U);
     return TxRead(l->Mapped,offset)!=~0U;
 }
+#include "live_stop.h"
+
 static NTSTATUS LiveRequest(PDEVICE_OBJECT fdo, PIRP irp, PIO_STACK_LOCATION sp,ULONG_PTR *bytes)
 {
     TX_EXTENSION *e=fdo->DeviceExtension;
@@ -237,6 +240,7 @@ static NTSTATUS LiveRequest(PDEVICE_OBJECT fdo, PIRP irp, PIO_STACK_LOCATION sp,
         want=req->Count;
     } else if(code==IOCTL_MTS_NET_STOP) {
         if(in||out) return STATUS_INVALID_PARAMETER;
+        return LiveMeasureStop(fdo);
     } else return STATUS_INVALID_DEVICE_REQUEST;
     KeAcquireSpinLock(&e->LiveLock,&irql);
     MTS_LIVE_OWNER *l=e->Live;
@@ -256,9 +260,6 @@ static NTSTATUS LiveRequest(PDEVICE_OBJECT fdo, PIRP irp, PIO_STACK_LOCATION sp,
     if(code==IOCTL_MTS_NET_INFO) {
         LiveInfo(l,buffer);
         *bytes=sizeof(MTS_NET_INFO); status=STATUS_SUCCESS;
-    } else if(code==IOCTL_MTS_NET_STOP) {
-        if(l->Active) LiveTrip(l,9,TRUE);
-        status=STATUS_SUCCESS;
     } else {
         MTS_NET_BATCH_IN *req=buffer;
         MTS_NET_BATCH_OUT *reply=buffer;
@@ -327,3 +328,4 @@ done:
     KeReleaseSpinLock(&e->LiveLock,irql);
     return status;
 }
+
