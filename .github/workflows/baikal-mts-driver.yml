@@ -38,6 +38,10 @@ jobs:
         shell: pwsh
         run: ./windows/ps4gbe/Collect-MtsProbe.ps1 -SelfTest
 
+      - name: Test diagnostics decoder in Windows PowerShell 5.1
+        shell: powershell
+        run: ./windows/ps4gbe/Collect-MtsProbe.ps1 -SelfTest
+
       - uses: actions/cache@v4
         with:
           path: ~/wdk
