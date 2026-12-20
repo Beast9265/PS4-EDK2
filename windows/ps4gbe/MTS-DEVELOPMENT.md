@@ -1,23 +1,14 @@
-# Baikal MTS: disconnected NDIS lifecycle build (Ethernet 1.0.0.9, glue 1.0.0.1, M3a)
-These are still diagnostic probes, not a working network adapter. Ethernet 1.0.0.9 reads the PHY and may issue one exact volatile MMD30:0147 zero write
-if the observed value is 0x0010 and all hardware checks pass. The glue remains read-only.
-**Expect Code 0 with media disconnected if M3a succeeds.** Prior versions intentionally returned Code 10. No Ethernet traffic yet. Use a dedicated test-mode Windows installation or
-the existing authorized CKS signing process; this branch does not change signing policy.
+# Baikal MTS: live glue gate and offline packet rings (Ethernet 1.0.0.10, glue 1.0.0.2, M3b)
+This remains a diagnostic driver. **Expect Code 0, media disconnected. No live Ethernet traffic or DMA publication.** Use the existing authorized signing workflow or a dedicated test-mode Windows installation. Do not change the working firmware, GPU package or signing configuration.
 
 ## Test
-1. Use a fresh copy of the Actions artifact. Install via the packaged
-   `ps4gbe/install.cmd` (local test signing, only on a test-mode Windows installation).
-2. Test the separate glue driver first via packaged `ps4mtsglue/install.cmd`.
-   Verify that the system stays responsive and read its PnP status before
-   installing the Ethernet package via `ps4gbe/install.cmd`. (The glue is
-   a newly implemented system function driver, so keep a recovery path.)
-   Confirm Ethernet DriverVer 1.0.0.9 and connect the cable. If glue 1.0.0.1 already starts, leave it installed.
-3. Wait a few seconds; if Device Manager shows the adapter started, test a PnP restart once (`pnputil /restart-device` with the exact Ethernet instance ID). Then run PowerShell as administrator in the extracted
-   artifact directory, and run:
+1. Keep the previous known-good test package and a recovery path. Extract the new Actions artifact.
+2. Run `ps4mtsglue/install.cmd` as administrator first; confirm that the glue function starts (Code 0). Do not proceed if Windows crashes or glue cannot start.
+3. Run `ps4gbe/install.cmd` as administrator. Confirm Ethernet 1.0.0.10, attach the Ethernet cable, and wait for the adapter to start. If Code 0, restart the Ethernet device once using its exact instance ID:
+   `pnputil /restart-device "<Ethernet instance ID>"`
+4. From the extracted artifact root, in administrator PowerShell:
    `powershell -NoProfile -ExecutionPolicy Bypass -File .\Collect-MtsProbe.ps1`
-4. Return `mts-probe.txt` and the appropriate `install.log` if installation failed.
-   The report includes device instance IDs and inherited MAC words; review
-   these before sharing publicly. Prefer a cold boot with the cable connected.
+5. Return mts-probe.txt and install.log if either installation fails. If the idle-stop probe fails, do not repeatedly restart the adapter; cold power cycle and revert to the known-good package if necessary. Review instance IDs and MAC values before public sharing.
 
 ## NDIS diagnostic format
 Each record begins with marker 0x4D545330 and a stage number. Existing M0
@@ -243,6 +234,21 @@ without pretending actual traffic or that DMA teardown is solved.
 The next work is live glue ownership plus a supported drain or reset
 mechanism; no publication until that is qualified.
 
+## Hardware result: M3a (Ethernet 1.0.0.9, CUH-2002B)
+The returned hardware report confirmed Code 0 and media disconnected, 256 MDLs/NBLs verified, four unpublished coherent DMA buffers retained, and successful pause/halt/restart with 256 MDLs, 256 NBLs and four DMA buffers freed. Fresh initialization restored the generation. Physical PHY link was 1000 Mbps full duplex. The version-1 bus reset interface was returned and dereferenced, but SupportedResetTypes was zero. PCIe FLR was not advertised. No reset can be assumed available.
+
+## M3b: live gate snapshot, idle control and packet models
+- Glue 1.0.0.2 publishes a private kernel-only device interface after PnP start and exact identity/resource qualification. Keep only the validated gate DWORD mapped, read it under a spinlock, and revoke access on stop, surprise removal, removal or a non-D0 power request. D0 alone does not requalify it. No writes to glue registers, no user-mode interface access.
+- Ethernet queries exactly one enabled glue interface and accepts only version 1, correct PCI identity/location, gate zero, nonzero generation and live flag. A failed query skips idle-stop testing rather than making up an owner. This is a snapshot, not a persistent DMA lease.
+- With the existing hardware qualification and a live gate snapshot, verify both engine controls are already idle, ring bases match the observed inherited baseline, pointers are in the inherited rings and the mask is 0x1018. Mask interrupts, issue the stop commands, bound the poll and verify stable pointers and bases before restoring the original mask. No ring-base change, interrupt acknowledgement, start command or doorbell. Failure rejects the new instance; an intermediate mask may remain changed. A successful idle stop does NOT prove in-flight DMA can be drained.
+- Implement TX/RX descriptor ownership and validation against the unpublished test allocations: bounded TX length, minimum frame padding, reject tagged frames, full-ring protection, retire completed TX, validate RX addresses/status/length, recycle RX ownership last. Exercise 257 TX submissions/completions including wrap and 128 accepted / 128 CRC-dropped synthetic RX completions. Reinitialize and reverify all descriptors and buffers before retaining them. Still no NDIS sends or receive indications.
+- Stage 27: glue interface status, enable, generation, gate mapping.
+- Stage 28: Ethernet live snapshot query; status, count, version, PCI ID, raw gate, generation, flags.
+- Stage 29: packet self-test result, TX submitted/retired, RX accepted/dropped, full-ring refusal, final revalidation.
+- Stage 30: idle stop reason (0 success, 1 precondition, 2 mask readback, 3 TX stop, 4 RX stop, 5 changed state, 6 mask restoration), TX/RX controls, initial/final mask, stable pointer flags. Stage absent if the glue query or prior qualification did not qualify the probe.
+
+Next hardware gate: verify stages 27–30, PnP restart and absence of bugchecks. Before publishing DMA, establish a reliable engine drain and halt/removal contract or equivalent containment. Do not use the Linux permanently retained DMA model as a Windows lifecycle contract.
+
 ## References and gates
 - https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ndis/nf-ndis-ndismgetbusdata
 - https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/working-with-guid-device-reset-interface-standard
@@ -253,8 +259,4 @@ mechanism; no publication until that is qualified.
 The GPL-2.0 Windows driver uses documented hardware facts from the GPL-2.0
 Linux references above, with attribution. Linux has demonstrated traffic on
 its hardware, but its retained DMA model is not a Windows halt contract.
-M3a has mocked host tests of NDIS storage/cleanup; Windows hardware results are pending.
-Do not enable DMA until address translation, descriptor/ownership tests and
-a safe halt/removal strategy are established. M2 will model that ownership
-offline before any actual descriptor publication. MSI, offloads, PHY tuning,
-power transitions and reset remain outside this build.
+M3b has mocked tests of ring ownership, packet bounds, idle stop and glue access revocation. Hardware results for M3b are pending. No DMA publication, MSI changes, offload activation or reset until the lifecycle safety gates pass.
