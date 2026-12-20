@@ -1,11 +1,11 @@
-; Baikal experimental TX-only diagnostic (exact CUH-2002B GBE ID).
+; Baikal experimental TX/RX diagnostic (exact CUH-2002B GBE ID).
 [Version]
 Signature="$WINDOWS NT$"
 Class=System
 ClassGuid={4d36e97d-e325-11ce-bfc1-08002be10318}
 Provider=%Mfg%
 CatalogFile=ps4mtstxprobe.cat
-DriverVer=12/20/2026,1.0.0.13
+DriverVer=12/20/2026,1.0.0.14
 PnpLockdown=1
 
 [DestinationDirs]
@@ -53,5 +53,5 @@ HKR,,TypesSupported,0x00010001,7
 
 [Strings]
 Mfg="PS4 UEFI"
-DiskName="PS4 Baikal TX-only diagnostic"
-Description="PS4 Baikal TX-only diagnostic (NOT a network adapter)"
+DiskName="PS4 Baikal TX/RX diagnostic"
+Description="PS4 Baikal TX/RX diagnostic (NOT a network adapter)"
