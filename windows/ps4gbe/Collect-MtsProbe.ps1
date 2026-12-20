@@ -37,6 +37,10 @@ $Fields = @{
     24 = @('InitializeStatus','MDLs','NBLs','NdisBuffersVerified','DmaRetained','NblPool','DmaPublished')
     25 = @('Action','Paused','Halting','DmaPublished','Reserved1','Reserved2','Reserved3')
     26 = @('MDLsFreed','NBLsFreed','DmaBuffersFreed','DmaDeregistered','DmaPublished','Reserved1','Reserved2')
+    27 = @('InterfaceStatus','InterfaceEnabled','Generation','GateMapped')
+    28 = @('QueryStatus','InterfaceCount','Version','VendorDevice','GateValue','Generation','Flags')
+    29 = @('Reason','TXSubmitted','TXRetired','RXAccepted','RXDropped','FullRingRefused','Reverified')
+    30 = @('Reason','TX34','RX38','MaskBefore','MaskAfter','TXPointerStable','RXPointerStable')
 }
 function Read-HexLE32([string]$Hex, [int]$At) {
     [Convert]::ToUInt32(($Hex.Substring($At+6,2) + $Hex.Substring($At+4,2) +
@@ -48,7 +52,7 @@ function Get-MtsRecord([string]$Hex) {
     for ($i=0; $i+16 -le $Hex.Length; $i+=2) {
         if ($Hex.Substring($i,8) -ine '3053544D') { continue }
         $stage = Read-HexLE32 $Hex ($i+8)
-        if ($stage -lt 1 -or $stage -gt 26) { continue }
+        if ($stage -lt 1 -or $stage -gt 30) { continue }
         $stage = [int]$stage
         $names = $Fields[$stage]
         if ($i+16+8*$names.Count -gt $Hex.Length) { continue }
@@ -156,6 +160,18 @@ function Format-MtsRecord($Record) {
     if ($Record.Stage -eq 26) {
         '  Halt/failure cleanup: MDLs={0}, NBLs={1}, DMA buffers={2}, deregistered={3}; no published DMA.' -f $Record.Values.MDLsFreed,$Record.Values.NBLsFreed,$Record.Values.DmaBuffersFreed,($Record.Values.DmaDeregistered -ne 0)
     }
+    if ($Record.Stage -eq 27) {
+        '  Glue live interface: enabled={0}, generation={1}, gate mapped={2}' -f ($Record.Values.InterfaceEnabled -ne 0),$Record.Values.Generation,($Record.Values.GateMapped -ne 0)
+    }
+    if ($Record.Stage -eq 28) {
+        '  Live gate snapshot: status=0x{0:X8}, interfaces={1}, generation={2}, gate=0x{3:X8}; not a DMA lease.' -f $Record.Values.QueryStatus,$Record.Values.InterfaceCount,$Record.Values.Generation,$Record.Values.GateValue
+    }
+    if ($Record.Stage -eq 29) {
+        '  Offline packet self-test: reason={0}, TX submitted={1}, retired={2}, RX accepted={3}, dropped={4}, ring full refused={5}, reverified={6}' -f $Record.Values.Reason,$Record.Values.TXSubmitted,$Record.Values.TXRetired,$Record.Values.RXAccepted,$Record.Values.RXDropped,$Record.Values.FullRingRefused,$Record.Values.Reverified
+    }
+    if ($Record.Stage -eq 30) {
+        '  Idle stop probe: reason={0}, TX pointer stable={1}, RX pointer stable={2}; not proof of DMA drain.' -f $Record.Values.Reason,$Record.Values.TXPointerStable,$Record.Values.RXPointerStable
+    }
     if ($Record.Stage -eq 8) {
         $issues = $Record.Values.BaselineIssues
         if ($issues -eq 0) { '  Matches the Linux MAC/ring-control comparison, NOT proof of safe DMA or glue ownership.' }
@@ -172,7 +188,7 @@ if ($SelfTest) {
     $r = @(Get-MtsRecord '3053544D08000000010200000504030210000000')
     if ($r.Count -ne 1 -or $r[0].Values.BaselineIssues -ne 16) { throw 'stage 8 decode failed' }
     if (@(Get-MtsRecord '3053544D03000000').Count -ne 0) { throw 'truncated record accepted' }
-    if (@(Get-MtsRecord '3053544D1B00000000000000').Count -ne 0) { throw 'unknown stage accepted' }
+    if (@(Get-MtsRecord '3053544D1F00000000000000').Count -ne 0) { throw 'unknown stage accepted' }
     $r = @(Get-MtsRecord '3053544D09000000040000C200000000000000C20000000001000000')
     if ($r.Count -ne 1 -or $r[0].Stage -ne 9 -or $r[0].Values.BAR0Low -ne 3254779908 -or $r[0].Values.DecodeValid -ne 1) { throw 'stage 9 decode failed' }
     $r = @(Get-MtsRecord '3053544D0B00000000000000000000000300000003000000500491C80000000000000000')
@@ -212,7 +228,15 @@ if ($SelfTest) {
     if (((Format-MtsRecord $r[0]) -join ' ') -notmatch 'NDIS lifecycle: halt') { throw 'stage 25 lifecycle decode failed' }
     $r = @(Get-MtsRecord '3053544d1a00000000010000000100000400000001000000000000000000000000000000')
     if (((Format-MtsRecord $r[0]) -join ' ') -notmatch 'MDLs=256, NBLs=256, DMA buffers=4, deregistered=True') { throw 'stage 26 cleanup decode failed' }
-    'MTS collector decode tests: 23 passed'
+    $r = @(Get-MtsRecord '3053544d1b00000000000000010000000100000001000000')
+    if ($r.Count -ne 1 -or $r[0].Values.Generation -ne 1 -or $r[0].Values.GateMapped -ne 1) { throw 'stage 27 decode failed' }
+    $r = @(Get-MtsRecord '3053544d1c0000000000000001000000010000004d10db90000000000100000001000000')
+    if ($r.Count -ne 1 -or $r[0].Values.VendorDevice -ne [uint32]2430275661 -or $r[0].Values.Flags -ne 1) { throw 'stage 28 decode failed' }
+    $r = @(Get-MtsRecord '3053544d1d00000000000000010100000101000080000000800000000100000001000000')
+    if (((Format-MtsRecord $r[0]) -join ' ') -notmatch 'TX submitted=257, retired=257, RX accepted=128, dropped=128') { throw 'stage 29 decode failed' }
+    $r = @(Get-MtsRecord '3053544d1e00000000000000000000000000000018100000181000000100000001000000')
+    if ($r.Count -ne 1 -or $r[0].Values.MaskAfter -ne 0x1018 -or $r[0].Values.RXPointerStable -ne 1) { throw 'stage 30 decode failed' }
+    'MTS collector decode tests: 27 passed'
     return
 }
 & {
