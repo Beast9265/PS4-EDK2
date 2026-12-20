@@ -1,4 +1,4 @@
-# Read-only Windows PnP/NDIS diagnostics for Baikal MTS M0-M5.
+# Read-only Windows PnP/NDIS diagnostics for Baikal MTS M0-M6.
 [CmdletBinding()]
 param(
     [ValidateRange(1,168)][int]$Hours = 24,
@@ -48,6 +48,12 @@ $Fields = @{
     35 = @('StopReason','TXControl','RXControl','PendingSamples','StableSamples','Mask','Retained')
     36 = @('GuardStatus','Word1','Word3','IdleEntries','FrameIntact','RawGuard','Retained')
     37 = @('Reason','RingBus','FrameBus','RawBytes','PCICommand','Link','GateStatus')
+    38 = @('Reason','RingBus','PoolBus','RawBytes','PCICommand','Link','GateStatus')
+    39 = @('Reason','Published','Seen','Good','Dropped','Matched','MatchLength')
+    40 = @('StopReason','TXControl','RXControl','PendingSamples','StableSamples','Mask','Retained')
+    41 = @('GuardStatus','Addresses','RingPadding','CPUOwned','RawGuard','MatchWord0','Retained')
+    42 = @('ArmStatus','Armed','ReachedState','BarStatus','GateStatus','PCICommand','Link')
+    43 = @('Reason','PHYID2','PHYID3','Page','BMCR','MmdBefore','MmdAfter')
 }
 function Read-HexLE32([string]$Hex, [int]$At) {
     [Convert]::ToUInt32(($Hex.Substring($At+6,2) + $Hex.Substring($At+4,2) +
@@ -59,7 +65,7 @@ function Get-MtsRecord([string]$Hex) {
     for ($i=0; $i+16 -le $Hex.Length; $i+=2) {
         if ($Hex.Substring($i,8) -ine '3053544D') { continue }
         $stage = Read-HexLE32 $Hex ($i+8)
-        if ($stage -lt 1 -or $stage -gt 37) { continue }
+        if ($stage -lt 1 -or $stage -gt 43) { continue }
         $stage = [int]$stage
         $names = $Fields[$stage]
         if ($i+16+8*$names.Count -gt $Hex.Length) { continue }
@@ -197,6 +203,18 @@ function Format-MtsRecord($Record) {
     if ($Record.Stage -eq 36) {
         '  Live buffer guards: reason={0}, idle entries={1}, frame intact={2}, raw guard={3}' -f $Record.Values.GuardStatus,$Record.Values.IdleEntries,$Record.Values.FrameIntact,$Record.Values.RawGuard
     }
+    if ($Record.Stage -eq 39) {
+        '  Live RX test: reason={0}, published={1}, seen={2}, good={3}, dropped={4}, marker matched={5}, length={6}' -f $Record.Values.Reason,$Record.Values.Published,$Record.Values.Seen,$Record.Values.Good,$Record.Values.Dropped,$Record.Values.Matched,$Record.Values.MatchLength
+    }
+    if ($Record.Stage -eq 40) {
+        '  RX stop: reason={0}, pending samples={1}, stable samples={2}, retained={3}; cold power cycle required.' -f $Record.Values.StopReason,$Record.Values.PendingSamples,$Record.Values.StableSamples,$Record.Values.Retained
+    }
+    if ($Record.Stage -eq 41) {
+        '  RX guards: reason={0}, addresses={1}, ring padding={2}, CPU-owned={3}, raw guard={4}' -f $Record.Values.GuardStatus,$Record.Values.Addresses,$Record.Values.RingPadding,$Record.Values.CPUOwned,$Record.Values.RawGuard
+    }
+    if ($Record.Stage -eq 42) {
+        '  RX diagnostic: armed={0}, reached state={1}, link=0x{2:X8}' -f $Record.Values.Armed,$Record.Values.ReachedState,$Record.Values.Link
+    }
     if ($Record.Stage -eq 8) {
         $issues = $Record.Values.BaselineIssues
         if ($issues -eq 0) { '  Matches the Linux MAC/ring-control comparison, NOT proof of safe DMA or glue ownership.' }
@@ -213,7 +231,7 @@ if ($SelfTest) {
     $r = @(Get-MtsRecord '3053544D08000000010200000504030210000000')
     if ($r.Count -ne 1 -or $r[0].Values.BaselineIssues -ne 16) { throw 'stage 8 decode failed' }
     if (@(Get-MtsRecord '3053544D03000000').Count -ne 0) { throw 'truncated record accepted' }
-    if (@(Get-MtsRecord '3053544D2600000000000000').Count -ne 0) { throw 'unknown stage accepted' }
+    if (@(Get-MtsRecord '3053544D2C00000000000000').Count -ne 0) { throw 'unknown stage accepted' }
     $r = @(Get-MtsRecord '3053544D09000000040000C200000000000000C20000000001000000')
     if ($r.Count -ne 1 -or $r[0].Stage -ne 9 -or $r[0].Values.BAR0Low -ne 3254779908 -or $r[0].Values.DecodeValid -ne 1) { throw 'stage 9 decode failed' }
     $r = @(Get-MtsRecord '3053544D0B00000000000000000000000300000003000000500491C80000000000000000')
@@ -275,7 +293,19 @@ if ($SelfTest) {
     if ($r.Count -ne 1 -or $r[0].Values.IdleEntries -ne 255) { throw 'TX guard decode failed' }
     $r = @(Get-MtsRecord '3053544d250000000000000000400020008000200090000046051000190b000000000000')
     if ($r.Count -ne 1 -or $r[0].Values.RawBytes -ne 0x9000) { throw 'TX prepublication decode failed' }
-    'MTS collector decode tests: 34 passed'
+    $r = @(Get-MtsRecord '3053544d260000000000000000400020008000200080060046051000190b000000000000')
+    if ($r.Count -ne 1 -or $r[0].Values.RawBytes -ne 0x68000) { throw 'RX prepublication decode failed' }
+    $r = @(Get-MtsRecord '3053544d270000000000000001000000030000000200000001000000010000003c000000')
+    if (((Format-MtsRecord $r[0]) -join ' ') -notmatch 'marker matched=1, length=60') { throw 'RX marker decode failed' }
+    $r = @(Get-MtsRecord '3053544d280000000000000000000000000000000000000008000000faff7f0001000000')
+    if ($r.Count -ne 1 -or $r[0].Values.StableSamples -ne 8) { throw 'RX stop decode failed' }
+    $r = @(Get-MtsRecord '3053544d2900000000000000000100000100000003000000010000003c0000b001000000')
+    if ($r.Count -ne 1 -or $r[0].Values.Addresses -ne 256) { throw 'RX guard decode failed' }
+    $r = @(Get-MtsRecord '3053544d2a000000000000000100000009000000000000000000000046051000190b0000')
+    if ($r.Count -ne 1 -or $r[0].Values.ReachedState -ne 9) { throw 'RX arm decode failed' }
+    $r = @(Get-MtsRecord '3053544d2b00000000000000a20300004194000000000000401000001000000000000000')
+    if ($r.Count -ne 1 -or $r[0].Values.MmdAfter -ne 0 -or $r[0].Values.PHYID3 -ne 0x9441) { throw 'RX cold boot PHY decode failed' }
+    'MTS collector decode tests: 40 passed'
     return
 }
 & {
