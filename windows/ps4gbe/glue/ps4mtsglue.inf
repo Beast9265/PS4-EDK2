@@ -1,0 +1,52 @@
+; Baikal PCIe glue diagnostic function driver (only 104d:90db).
+[Version]
+Signature="$WINDOWS NT$"
+Class=System
+ClassGuid={4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider=%Mfg%
+CatalogFile=ps4mtsglue.cat
+DriverVer=12/20/2026,1.0.0.0
+PnpLockdown=1
+
+[DestinationDirs]
+DefaultDestDir=13
+
+[SourceDisksNames]
+1=%DiskName%
+
+[SourceDisksFiles]
+ps4mtsglue.sys=1
+
+[Manufacturer]
+%Mfg%=Baikal,NTamd64.10.0
+
+[Baikal.NTamd64.10.0]
+%Description%=Glue,PCI\VEN_104D&DEV_90DB
+
+[Glue.NT]
+CopyFiles=Glue.Files
+
+[Glue.Files]
+ps4mtsglue.sys
+
+[Glue.NT.Services]
+AddService=ps4mtsglue,0x2,Glue.Service,Glue.EventLog
+
+[Glue.Service]
+DisplayName=%Description%
+ServiceType=1
+StartType=3
+ErrorControl=1
+ServiceBinary=%13%\ps4mtsglue.sys
+
+[Glue.EventLog]
+AddReg=Glue.EventLog.Reg
+
+[Glue.EventLog.Reg]
+HKR,,EventMessageFile,0x00020000,"%%SystemRoot%%\System32\IoLogMsg.dll"
+HKR,,TypesSupported,0x00010001,7
+
+[Strings]
+Mfg="PS4 UEFI"
+DiskName="PS4 Baikal MTS glue driver"
+Description="PS4 Baikal PCIe Glue (MTS diagnostic)"
