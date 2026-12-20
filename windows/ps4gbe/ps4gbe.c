@@ -96,6 +96,8 @@ typedef struct _ADAPTER {
     u32                     Flags;          // SKY2_HW_*
     u16                     PhyAddr;
     u16                     DeviceId;
+    struct _MTS_DMA_STATE   *MtsDma; /* Baikal unpublished common buffers */
+    PUCHAR                  MtsRxIndication; /* CPU-only NDIS receive storage */
 
     // DMA block (below 2 GiB)
     PVOID                   DmaVa;
@@ -210,6 +212,45 @@ static const NDIS_OID gSupportedOids[] = {
     OID_GEN_STATISTICS,
     OID_TCP_OFFLOAD_PARAMETERS,
     OID_OFFLOAD_ENCAPSULATION,
+    OID_GEN_INTERRUPT_MODERATION,
+    OID_802_3_PERMANENT_ADDRESS,
+    OID_802_3_CURRENT_ADDRESS,
+    OID_802_3_MULTICAST_LIST,
+    OID_802_3_MAXIMUM_LIST_SIZE,
+    OID_802_3_RCV_ERROR_ALIGNMENT,
+    OID_802_3_XMIT_ONE_COLLISION,
+    OID_802_3_XMIT_MORE_COLLISIONS,
+};
+
+static const NDIS_OID gMtsSupportedOids[] = {
+    OID_GEN_SUPPORTED_LIST,
+    OID_GEN_HARDWARE_STATUS,
+    OID_GEN_MEDIA_SUPPORTED,
+    OID_GEN_MEDIA_IN_USE,
+    OID_GEN_PHYSICAL_MEDIUM,
+    OID_GEN_MAXIMUM_LOOKAHEAD,
+    OID_GEN_MAXIMUM_FRAME_SIZE,
+    OID_GEN_MAXIMUM_TOTAL_SIZE,
+    OID_GEN_TRANSMIT_BLOCK_SIZE,
+    OID_GEN_RECEIVE_BLOCK_SIZE,
+    OID_GEN_TRANSMIT_BUFFER_SPACE,
+    OID_GEN_RECEIVE_BUFFER_SPACE,
+    OID_GEN_VENDOR_ID,
+    OID_GEN_VENDOR_DESCRIPTION,
+    OID_GEN_VENDOR_DRIVER_VERSION,
+    OID_GEN_DRIVER_VERSION,
+    OID_GEN_CURRENT_PACKET_FILTER,
+    OID_GEN_CURRENT_LOOKAHEAD,
+    OID_GEN_MAC_OPTIONS,
+    OID_GEN_LINK_SPEED,
+    OID_GEN_MEDIA_CONNECT_STATUS,
+    OID_GEN_MAXIMUM_SEND_PACKETS,
+    OID_GEN_XMIT_OK,
+    OID_GEN_RCV_OK,
+    OID_GEN_XMIT_ERROR,
+    OID_GEN_RCV_ERROR,
+    OID_GEN_RCV_NO_BUFFER,
+    OID_GEN_STATISTICS,
     OID_GEN_INTERRUPT_MODERATION,
     OID_802_3_PERMANENT_ADDRESS,
     OID_802_3_CURRENT_ADDRESS,
@@ -1852,6 +1893,17 @@ static VOID MiniportSend(NDIS_HANDLE Ctx, PNET_BUFFER_LIST Nbls, NDIS_PORT_NUMBE
 
     UNREFERENCED_PARAMETER(Port);
 
+    if (A->DeviceId == 0x90d8U) {
+        /* No MTS TX publication yet. Complete every NBL exactly once
+         * without looking at the packet contents or Sky2 state. */
+        NDIS_STATUS st = A->Paused ? NDIS_STATUS_PAUSED : NDIS_STATUS_MEDIA_DISCONNECTED;
+        for (nbl = Nbls; nbl; nbl = NET_BUFFER_LIST_NEXT_NBL(nbl))
+            NET_BUFFER_LIST_STATUS(nbl) = st;
+        if (Nbls)
+            NdisMSendNetBufferListsComplete(A->AdapterHandle, Nbls,
+                dpc ? NDIS_SEND_COMPLETE_FLAGS_DISPATCH_LEVEL : 0);
+        return;
+    }
     if (!dpc) KeRaiseIrql(DISPATCH_LEVEL, &irql);
 
     NdisDprAcquireSpinLock(&A->TxLock);
@@ -1906,6 +1958,8 @@ static VOID MiniportReturnNbls(NDIS_HANDLE Ctx, PNET_BUFFER_LIST Nbls, ULONG Fla
     BOOLEAN          dpc = NDIS_TEST_RETURN_AT_DISPATCH_LEVEL(Flags);
     LONG             n = 0;
 
+    /* Baikal has never indicated an NBL in this build. */
+    if (A->DeviceId == 0x90d8U) return;
     if (!dpc) KeRaiseIrql(DISPATCH_LEVEL, &irql);
     for (nbl = Nbls; nbl; nbl = next) {
         next = NET_BUFFER_LIST_NEXT_NBL(nbl);
@@ -2002,7 +2056,10 @@ static NDIS_STATUS QueryInfo(PADAPTER A, PNDIS_OID_REQUEST R)
     NDIS_INTERRUPT_MODERATION_PARAMETERS im;
 
     switch (oid) {
-    case OID_GEN_SUPPORTED_LIST:     src = (PVOID)gSupportedOids; slen = sizeof(gSupportedOids); break;
+    case OID_GEN_SUPPORTED_LIST:
+        if (A->DeviceId == 0x90d8U) { src = (PVOID)gMtsSupportedOids; slen = sizeof(gMtsSupportedOids); }
+        else { src = (PVOID)gSupportedOids; slen = sizeof(gSupportedOids); }
+        break;
     case OID_GEN_HARDWARE_STATUS:    u32v = NdisHardwareStatusReady; break;
     case OID_GEN_MEDIA_SUPPORTED:
     case OID_GEN_MEDIA_IN_USE:       u32v = NdisMedium802_3; break;
@@ -2016,7 +2073,10 @@ static NDIS_STATUS QueryInfo(PADAPTER A, PNDIS_OID_REQUEST R)
     case OID_GEN_TRANSMIT_BUFFER_SPACE: u32v = ETH_FRAME_MAX * TX_PENDING; break;
     case OID_GEN_RECEIVE_BUFFER_SPACE:  u32v = ETH_FRAME_MAX * RX_PENDING; break;
     case OID_GEN_VENDOR_ID:          u32v = 0xFFFFFF00 | 0x00; break;   // no IEEE OUI of our own
-    case OID_GEN_VENDOR_DESCRIPTION: src = PS4GBE_VENDOR_DESC; slen = sizeof(PS4GBE_VENDOR_DESC); break;
+    case OID_GEN_VENDOR_DESCRIPTION:
+        if (A->DeviceId == 0x90d8U) { src = "Sony PS4 Baikal MTS Ethernet"; slen = sizeof("Sony PS4 Baikal MTS Ethernet"); }
+        else { src = PS4GBE_VENDOR_DESC; slen = sizeof(PS4GBE_VENDOR_DESC); }
+        break;
     case OID_GEN_VENDOR_DRIVER_VERSION: u32v = PS4GBE_DRIVER_VERSION; break;
     case OID_GEN_DRIVER_VERSION:     u32v = (NDIS_MINIPORT_MAJOR_VERSION << 8) | NDIS_MINIPORT_MINOR_VERSION; slen = sizeof(USHORT); break;
     case OID_GEN_CURRENT_PACKET_FILTER: u32v = A->PacketFilter; break;
@@ -2117,8 +2177,10 @@ static NDIS_STATUS SetInfo(PADAPTER A, PNDIS_OID_REQUEST R)
 
     switch (oid) {
     case OID_TCP_OFFLOAD_PARAMETERS:
+        if (A->DeviceId == 0x90d8U) return NDIS_STATUS_NOT_SUPPORTED;
         return SetOffload(A, (const NDIS_OFFLOAD_PARAMETERS *)buf, blen);
     case OID_OFFLOAD_ENCAPSULATION:
+        if (A->DeviceId == 0x90d8U) return NDIS_STATUS_NOT_SUPPORTED;
         return NDIS_STATUS_SUCCESS;                     // Ethernet II, the only one there is here
     case OID_GEN_CURRENT_PACKET_FILTER:
         if (blen < sizeof(ULONG)) {
@@ -2132,7 +2194,7 @@ static NDIS_STATUS SetInfo(PADAPTER A, PNDIS_OID_REQUEST R)
         KeRaiseIrql(DISPATCH_LEVEL, &irql);
         NdisDprAcquireSpinLock(&A->PollLock);
         A->PacketFilter = *(ULONG *)buf;
-        sky2_set_multicast(A);
+        if (A->DeviceId != 0x90d8U) sky2_set_multicast(A);
         NdisDprReleaseSpinLock(&A->PollLock);
         KeLowerIrql(irql);
         R->DATA.SET_INFORMATION.BytesRead = sizeof(ULONG);
@@ -2147,7 +2209,7 @@ static NDIS_STATUS SetInfo(PADAPTER A, PNDIS_OID_REQUEST R)
         NdisDprAcquireSpinLock(&A->PollLock);
         NdisMoveMemory(A->McList, buf, blen);
         A->McCount = blen / ETH_ALEN;
-        sky2_set_multicast(A);
+        if (A->DeviceId != 0x90d8U) sky2_set_multicast(A);
         NdisDprReleaseSpinLock(&A->PollLock);
         KeLowerIrql(irql);
         R->DATA.SET_INFORMATION.BytesRead = blen;
@@ -2539,6 +2601,9 @@ static NDIS_STATUS SetOffload(PADAPTER A, const NDIS_OFFLOAD_PARAMETERS *P, ULON
     return NDIS_STATUS_SUCCESS;
 }
 
+static NDIS_STATUS MtsStartAdapter(PADAPTER A, PNDIS_RESOURCE_LIST res);
+static void MtsFreeAdapter(PADAPTER A);
+
 /* Baikal MTS backend, M1 observation only. Hardware facts from the
  * Linux MTS2 baseline (meerzulee/linux-psx, 6.18-baikal-mts2) and
  * Gcsman110/ps4-mts-linux-driver's baikal-gbe-register-map.md.
@@ -2839,8 +2904,8 @@ done:
  * ring extents; 256 x 0x600 byte contiguous packet pools).
  * The returned address is the NIC logical address, NOT MmGetPhysicalAddress.
  * M2b initializes and verifies the unpublished MTS descriptors in CPU memory.
- * Never publish or retain these test buffers; no DMA address is written
- * into any hardware register.
+ * M3a retains qualified buffers only for the disconnected NDIS lifetime.
+ * No DMA address is written into any hardware register.
  * The extra alignment room is part of the original allocation and is
  * always freed using the original virtual/logical address and length. */
 #define MTS_DMA_RING_BYTES 0x4000U
@@ -2864,6 +2929,11 @@ typedef struct _MTS_DMA_EXTENT {
     ULONG RawLength, UsableLength, Alignment;
     ULONGLONG Logical;
 } MTS_DMA_EXTENT;
+
+typedef struct _MTS_DMA_STATE {
+    MTS_DMA_EXTENT Extent[MTS_DMA_EXTENTS];
+    NDIS_HANDLE Dma;
+} MTS_DMA_STATE;
 
 enum mts_dma_result {
     MtsDmaOk = 0, MtsDmaPrecondition = 1, MtsDmaRegisterFailed = 2,
@@ -2985,8 +3055,24 @@ static VOID MtsDmaProbeSgComplete(PDEVICE_OBJECT device, PVOID reserved,
     UNREFERENCED_PARAMETER(context);
 }
 
-static void MtsDmaProbe(NDIS_HANDLE h, PUCHAR mapped, ULONG phyResult,
-                        ULONG txBase, ULONG rxBase)
+/* Only used for buffers that were never published to the NIC. */
+static ULONG MtsFreeUnpublishedDma(NDIS_HANDLE h, MTS_DMA_EXTENT *m, NDIS_HANDLE dma)
+{
+    ULONG freed = 0;
+    for (ULONG i = MTS_DMA_EXTENTS; i != 0; --i) {
+        MTS_DMA_EXTENT *e = &m[i - 1U];
+        if (e->Cpu) {
+            NdisMFreeSharedMemory(h, e->RawLength, TRUE, e->Cpu, e->Raw);
+            e->Cpu = NULL;
+            ++freed;
+        }
+    }
+    if (dma) NdisMDeregisterScatterGatherDma(dma);
+    return freed;
+}
+
+static ULONG MtsDmaProbe(NDIS_HANDLE h, PUCHAR mapped, ULONG phyResult,
+                         ULONG txBase, ULONG rxBase, MTS_DMA_STATE *held)
 {
     MTS_DMA_EXTENT m[MTS_DMA_EXTENTS] = {0};
     NDIS_SG_DMA_DESCRIPTION desc = {0};
@@ -3053,17 +3139,12 @@ static void MtsDmaProbe(NDIS_HANDLE h, PUCHAR mapped, ULONG phyResult,
     }
 
 done:
-    /* All common buffers remained unpublished. Release in reverse order
-     * on every exit before unregistering the DMA handle. */
-    for (ULONG i = MTS_DMA_EXTENTS; i != 0; --i) {
-        MTS_DMA_EXTENT *e = &m[i - 1U];
-        if (e->Cpu) {
-            NdisMFreeSharedMemory(h, e->RawLength, TRUE, e->Cpu, e->Raw);
-            ++freed;
-        }
+    /* M3a can retain an unpublished generation through the NDIS lifetime.
+     * Failure and observation-only callers still free the original extents. */
+    if (!held || reason != MtsDmaOk) {
+        freed = MtsFreeUnpublishedDma(h, m, dma);
+        dma = NULL;
     }
-    if (dma)
-        NdisMDeregisterScatterGatherDma(dma);
     txCtrl = MtsRead32(mapped, MtsTxControl);
     rxCtrl = MtsRead32(mapped, MtsRxControl);
     txAfter = MtsRead32(mapped, MtsTxBase);
@@ -3071,11 +3152,19 @@ done:
     if (reason == MtsDmaOk &&
         (txCtrl || rxCtrl || txAfter != txBase || rxAfter != rxBase))
         reason = MtsDmaStateChanged;
+    if (held && reason == MtsDmaOk) {
+        for (ULONG i = 0; i < MTS_DMA_EXTENTS; ++i)
+            held->Extent[i] = m[i];
+        held->Dma = dma;
+    } else if (dma) {
+        freed = MtsFreeUnpublishedDma(h, m, dma);
+    }
     NdisWriteErrorLogEntry(h, NDIS_ERROR_CODE_UNSUPPORTED_CONFIGURATION, 9,
         MTS_DIAG_MARKER, (ULONG)18, reason, (ULONG)status, desc.ScatterGatherListSize,
         alignment, allocated, freed, total);
     NdisWriteErrorLogEntry(h, NDIS_ERROR_CODE_UNSUPPORTED_CONFIGURATION, 9,
         MTS_DIAG_MARKER, (ULONG)20, reason, txBase, rxBase, txAfter, rxAfter, txCtrl, rxCtrl);
+    return reason;
 }
 
 /* Read-only standard PCI capability inventory. Only read through NDIS,
@@ -3160,7 +3249,8 @@ done:
 
 /* Baikal owns a 4 KiB resource, not the Sky2 register aperture.
  * The mapping never reaches ADAPTER.Regs or any legacy reset/cleanup path. */
-static NDIS_STATUS MtsProbe(NDIS_HANDLE h, PNDIS_RESOURCE_LIST res)
+static NDIS_STATUS MtsProbeEx(NDIS_HANDLE h, PNDIS_RESOURCE_LIST res,
+                              MTS_DMA_STATE *held, UCHAR *mac)
 {
     ULONG bar0 = 0, barHigh = 0, pciCommand = 0, pciClass = 0;
     ULONGLONG barAddress = 0;
@@ -3294,16 +3384,25 @@ static NDIS_STATUS MtsProbe(NDIS_HANDLE h, PNDIS_RESOURCE_LIST res)
         control78, error9c, configAc);
 
     ULONG phyResult = MtsPhyProbe(h, (PUCHAR)mapped, &s, barAddress, pciCommand, pciClass, clock, smi);
-    /* Keep M0/M1 passive refusal unchanged. Only a successful PHY test
-     * can reach the unpublished NDIS common-buffer qualification. */
+    ULONG dmaResult = MtsDmaPrecondition;
     if (phyResult == MtsPhyOk) {
         MtsPciCapabilities(h, pciCommand);
-        MtsDmaProbe(h, (PUCHAR)mapped, phyResult, txBase, rxBase);
+        dmaResult = MtsDmaProbe(h, (PUCHAR)mapped, phyResult, txBase, rxBase, mac ? held : NULL);
     }
     NdisMUnmapIoSpace(h, mapped, match->u.Memory.Length);
 
-    /* No independent glue-owner interface yet, so deliberately fail start
-     * regardless of how closely the inherited baseline matches Linux. */
+    /* M3a starts a disconnected, CPU-only NDIS path. Decode the observed
+     * MAC register words in native byte order. The mapping is gone and
+     * the common buffers are retained but NEVER given to hardware. */
+    if (held && mac && dmaResult == MtsDmaOk) {
+        mac[0] = (UCHAR)(s.MacHigh >> 8);
+        mac[1] = (UCHAR)s.MacHigh;
+        mac[2] = (UCHAR)(s.MacLow >> 24);
+        mac[3] = (UCHAR)(s.MacLow >> 16);
+        mac[4] = (UCHAR)(s.MacLow >> 8);
+        mac[5] = (UCHAR)s.MacLow;
+        return NDIS_STATUS_SUCCESS;
+    }
     return NDIS_STATUS_NOT_SUPPORTED;
 }
 
@@ -3361,8 +3460,9 @@ static NDIS_STATUS MiniportInitialize(NDIS_HANDLE AdapterHandle, NDIS_HANDLE Dri
 
 
     if (devven == 0x90D8104DUL) {
-        st = MtsProbe(AdapterHandle, res);
-        goto fail;
+        st = MtsStartAdapter(A, res);
+        if (st != NDIS_STATUS_SUCCESS) MtsFreeAdapter(A);
+        return st;
     }
 
     // BAR0: the memory resource at the address in the BAR (not just the
@@ -3551,6 +3651,206 @@ fail:
     return st;
 }
 
+/* Standard bus-provided reset interface: query only, immediately release
+ * any reference. No reset is invoked, even if reported supported. */
+static const GUID MtsResetInterfaceGuid =
+    {0x649fdf26, 0x3bc0, 0x4813, {0xad, 0x24, 0x7e, 0x0c, 0x1e, 0xda, 0x3f, 0xa3}};
+
+static NTSTATUS MtsQueryCompletion(PDEVICE_OBJECT device, PIRP irp, PVOID context)
+{
+    UNREFERENCED_PARAMETER(device);
+    UNREFERENCED_PARAMETER(irp);
+    KeSetEvent((PKEVENT)context, IO_NO_INCREMENT, FALSE);
+    return STATUS_MORE_PROCESSING_REQUIRED;
+}
+
+static void MtsResetInterfaceProbe(NDIS_HANDLE h)
+{
+    PDEVICE_OBJECT lower = NULL;
+    DEVICE_RESET_INTERFACE_STANDARD iface = {0};
+    KEVENT done;
+    PIRP irp;
+    NTSTATUS status = STATUS_NOT_SUPPORTED;
+    ULONG size = 0, version = 0, types = 0, hasReset = 0, released = 0;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) goto log;
+    NdisMGetDeviceProperty(h, NULL, NULL, &lower, NULL, NULL);
+    if (!lower) goto log;
+    irp = IoAllocateIrp(lower->StackSize, FALSE);
+    if (!irp) {
+        status = STATUS_INSUFFICIENT_RESOURCES;
+        goto log;
+    }
+    KeInitializeEvent(&done, NotificationEvent, FALSE);
+    irp->IoStatus.Status = STATUS_NOT_SUPPORTED;
+    PIO_STACK_LOCATION sp = IoGetNextIrpStackLocation(irp);
+    sp->MajorFunction = IRP_MJ_PNP;
+    sp->MinorFunction = IRP_MN_QUERY_INTERFACE;
+    sp->Parameters.QueryInterface.InterfaceType = &MtsResetInterfaceGuid;
+    /* Version 1 layout through Reserved. Later optional operations are
+     * deliberately not requested by this compatibility probe. */
+    sp->Parameters.QueryInterface.Size = (USHORT)RTL_SIZEOF_THROUGH_FIELD(DEVICE_RESET_INTERFACE_STANDARD, Reserved);
+    sp->Parameters.QueryInterface.Version = 1;
+    sp->Parameters.QueryInterface.Interface = (PINTERFACE)&iface;
+    sp->Parameters.QueryInterface.InterfaceSpecificData = NULL;
+    IoSetCompletionRoutine(irp, MtsQueryCompletion, &done, TRUE, TRUE, TRUE);
+    status = IoCallDriver(lower, irp);
+    if (status == STATUS_PENDING)
+        KeWaitForSingleObject(&done, Executive, KernelMode, FALSE, NULL);
+    status = irp->IoStatus.Status;
+    IoFreeIrp(irp);
+    if (NT_SUCCESS(status)) {
+        size = iface.Size; version = iface.Version;
+        if (size >= RTL_SIZEOF_THROUGH_FIELD(DEVICE_RESET_INTERFACE_STANDARD, SupportedResetTypes))
+            types = iface.SupportedResetTypes;
+        hasReset = iface.DeviceReset != NULL;
+        if (iface.InterfaceDereference) {
+            iface.InterfaceDereference(iface.Context);
+            released = 1;
+        }
+    }
+log:
+    NdisWriteErrorLogEntry(h, NDIS_ERROR_CODE_UNSUPPORTED_CONFIGURATION, 9,
+        MTS_DIAG_MARKER, (ULONG)23, (ULONG)status, size, version, types,
+        hasReset, released, (ULONG)0);
+}
+
+/* M3a: prove the NDIS registration and PnP lifetime separately from hardware
+ * DMA activation. No timer/ISR, no receive indications, no TX submission,
+ * no MMIO mapping retained. CPU receive storage is separate from DMA. */
+static NDIS_STATUS MtsStartAdapter(PADAPTER A, PNDIS_RESOURCE_LIST res)
+{
+    NDIS_HANDLE h = A->AdapterHandle;
+    NDIS_STATUS st = NDIS_STATUS_RESOURCES;
+    NET_BUFFER_LIST_POOL_PARAMETERS pp = {0};
+    NDIS_MINIPORT_ADAPTER_GENERAL_ATTRIBUTES gen = {0};
+    ULONG mdls = 0, nbls = 0, checked = 0;
+    A->OptRxLoan = A->OptRxCsum = A->OptTxCsum = A->OptLso = 0;
+    A->CsumRx = A->CsumTx = A->LsoOn = FALSE;
+    A->MtsDma = NdisAllocateMemoryWithTagPriority(h, sizeof(*A->MtsDma), PS4GBE_TAG, NormalPoolPriority);
+    if (!A->MtsDma) goto done;
+    NdisZeroMemory(A->MtsDma, sizeof(*A->MtsDma));
+    st = MtsProbeEx(h, res, A->MtsDma, A->PermAddr);
+    if (st != NDIS_STATUS_SUCCESS) goto done;
+    if (!ValidEther(A->PermAddr)) {
+        st = NDIS_STATUS_INVALID_DATA;
+        goto done;
+    }
+    NdisMoveMemory(A->CurrAddr, A->PermAddr, ETH_ALEN);
+    MtsResetInterfaceProbe(h);
+
+    st = NDIS_STATUS_RESOURCES;
+    A->MtsRxIndication = NdisAllocateMemoryWithTagPriority(h,
+        MTS_DMA_POOL_BYTES, PS4GBE_TAG, NormalPoolPriority);
+    if (!A->MtsRxIndication) goto done;
+    NdisZeroMemory(A->MtsRxIndication, MTS_DMA_POOL_BYTES);
+    pp.Header.Type = NDIS_OBJECT_TYPE_DEFAULT;
+    pp.Header.Revision = NET_BUFFER_LIST_POOL_PARAMETERS_REVISION_1;
+    pp.Header.Size = NDIS_SIZEOF_NET_BUFFER_LIST_POOL_PARAMETERS_REVISION_1;
+    pp.ProtocolId = NDIS_PROTOCOL_ID_DEFAULT;
+    pp.fAllocateNetBuffer = TRUE;
+    pp.PoolTag = PS4GBE_TAG;
+    A->NblPool = NdisAllocateNetBufferListPool(h, &pp);
+    if (!A->NblPool) goto done;
+
+    for (ULONG i = 0; i < MTS_DMA_SLOTS; ++i) {
+        PUCHAR buf = A->MtsRxIndication + i * MTS_DMA_BUFFER_BYTES;
+        PNET_BUFFER nb;
+        A->RxMdl[i] = NdisAllocateMdl(h, buf, MTS_DMA_BUFFER_BYTES);
+        if (!A->RxMdl[i]) goto done;
+        ++mdls;
+        A->RxNbl[i] = NdisAllocateNetBufferAndNetBufferList(A->NblPool, 0, 0,
+            A->RxMdl[i], 0, MTS_DMA_BUFFER_BYTES);
+        if (!A->RxNbl[i]) goto done;
+        ++nbls;
+        A->RxNbl[i]->SourceHandle = h;
+        nb = NET_BUFFER_LIST_FIRST_NB(A->RxNbl[i]);
+        /* Offline NDIS buffer accessor test; no packet is indicated. */
+        if (!nb || NET_BUFFER_NEXT_NB(nb) || NET_BUFFER_DATA_LENGTH(nb) != MTS_DMA_BUFFER_BYTES ||
+            NdisGetDataBuffer(nb, MTS_DMA_BUFFER_BYTES, NULL, 1, 0) != buf) {
+            st = NDIS_STATUS_INVALID_DATA;
+            goto done;
+        }
+        NET_BUFFER_DATA_LENGTH(nb) = 0;
+        ++checked;
+    }
+
+    gen.Header.Type = NDIS_OBJECT_TYPE_MINIPORT_ADAPTER_GENERAL_ATTRIBUTES;
+    gen.Header.Revision = NDIS_MINIPORT_ADAPTER_GENERAL_ATTRIBUTES_REVISION_2;
+    gen.Header.Size = NDIS_SIZEOF_MINIPORT_ADAPTER_GENERAL_ATTRIBUTES_REVISION_2;
+    gen.MediaType = NdisMedium802_3;
+    gen.PhysicalMediumType = NdisPhysicalMedium802_3;
+    gen.MtuSize = ETH_DATA_LEN;
+    gen.MaxXmitLinkSpeed = gen.MaxRcvLinkSpeed = 1000000000ULL;
+    gen.XmitLinkSpeed = gen.RcvLinkSpeed = NDIS_LINK_SPEED_UNKNOWN;
+    gen.MediaConnectState = MediaConnectStateDisconnected;
+    gen.MediaDuplexState = MediaDuplexStateUnknown;
+    gen.LookaheadSize = ETH_DATA_LEN;
+    gen.PowerManagementCapabilitiesEx = NULL;
+    gen.MacOptions = NDIS_MAC_OPTION_COPY_LOOKAHEAD_DATA | NDIS_MAC_OPTION_TRANSFERS_NOT_PEND |
+                     NDIS_MAC_OPTION_NO_LOOPBACK;
+    gen.SupportedPacketFilters = NDIS_PACKET_TYPE_DIRECTED | NDIS_PACKET_TYPE_MULTICAST |
+        NDIS_PACKET_TYPE_ALL_MULTICAST | NDIS_PACKET_TYPE_BROADCAST | NDIS_PACKET_TYPE_PROMISCUOUS;
+    gen.MaxMulticastListSize = MAX_MCAST;
+    gen.MacAddressLength = ETH_ALEN;
+    NdisMoveMemory(gen.PermanentMacAddress, A->PermAddr, ETH_ALEN);
+    NdisMoveMemory(gen.CurrentMacAddress, A->CurrAddr, ETH_ALEN);
+    gen.AccessType = NET_IF_ACCESS_BROADCAST;
+    gen.DirectionType = NET_IF_DIRECTION_SENDRECEIVE;
+    gen.ConnectionType = NET_IF_CONNECTION_DEDICATED;
+    gen.IfType = IF_TYPE_ETHERNET_CSMACD;
+    gen.IfConnectorPresent = TRUE;
+    gen.SupportedStatistics =
+        NDIS_STATISTICS_XMIT_OK_SUPPORTED | NDIS_STATISTICS_RCV_OK_SUPPORTED |
+        NDIS_STATISTICS_XMIT_ERROR_SUPPORTED | NDIS_STATISTICS_RCV_ERROR_SUPPORTED |
+        NDIS_STATISTICS_RCV_NO_BUFFER_SUPPORTED | NDIS_STATISTICS_DIRECTED_FRAMES_RCV_SUPPORTED |
+        NDIS_STATISTICS_MULTICAST_FRAMES_RCV_SUPPORTED | NDIS_STATISTICS_BROADCAST_FRAMES_RCV_SUPPORTED |
+        NDIS_STATISTICS_DIRECTED_FRAMES_XMIT_SUPPORTED | NDIS_STATISTICS_MULTICAST_FRAMES_XMIT_SUPPORTED |
+        NDIS_STATISTICS_BROADCAST_FRAMES_XMIT_SUPPORTED | NDIS_STATISTICS_BYTES_RCV_SUPPORTED |
+        NDIS_STATISTICS_BYTES_XMIT_SUPPORTED | NDIS_STATISTICS_GEN_STATISTICS_SUPPORTED;
+    gen.SupportedPauseFunctions = NdisPauseFunctionsUnsupported;
+    gen.SupportedOidList = (PNDIS_OID)gMtsSupportedOids;
+    gen.SupportedOidListLength = sizeof(gMtsSupportedOids);
+    A->Paused = TRUE;
+    st = NdisMSetMiniportAttributes(h, (PNDIS_MINIPORT_ADAPTER_ATTRIBUTES)&gen);
+done:
+    NdisWriteErrorLogEntry(h, NDIS_ERROR_CODE_UNSUPPORTED_CONFIGURATION, 9,
+        MTS_DIAG_MARKER, (ULONG)24, (ULONG)st, mdls, nbls, checked,
+        (ULONG)(A->MtsDma && A->MtsDma->Dma != NULL),
+        (ULONG)(A->NblPool != NULL), (ULONG)0);
+    return st;
+}
+
+static void MtsFreeAdapter(PADAPTER A)
+{
+    NDIS_HANDLE h = A->AdapterHandle;
+    ULONG mdls = 0, nbls = 0, freed = 0, dmaReleased = 0;
+    for (ULONG i = MTS_DMA_SLOTS; i != 0; --i) {
+        if (A->RxNbl[i-1]) { NdisFreeNetBufferList(A->RxNbl[i-1]); ++nbls; }
+        if (A->RxMdl[i-1]) { NdisFreeMdl(A->RxMdl[i-1]); ++mdls; }
+    }
+    if (A->NblPool) NdisFreeNetBufferListPool(A->NblPool);
+    if (A->MtsRxIndication) NdisFreeMemory(A->MtsRxIndication, MTS_DMA_POOL_BYTES, 0);
+    if (A->MtsDma) {
+        dmaReleased = A->MtsDma->Dma != NULL;
+        freed = MtsFreeUnpublishedDma(h, A->MtsDma->Extent, A->MtsDma->Dma);
+        NdisFreeMemory(A->MtsDma, sizeof(*A->MtsDma), 0);
+    }
+    NdisWriteErrorLogEntry(h, NDIS_ERROR_CODE_UNSUPPORTED_CONFIGURATION, 9,
+        MTS_DIAG_MARKER, (ULONG)26, mdls, nbls, freed, dmaReleased,
+        (ULONG)0, (ULONG)0, (ULONG)0);
+    NdisFreeSpinLock(&A->TxLock);
+    NdisFreeSpinLock(&A->PollLock);
+    NdisFreeMemory(A, sizeof(*A), 0);
+}
+
+static void MtsLogLifecycle(PADAPTER A, ULONG action)
+{
+    NdisWriteErrorLogEntry(A->AdapterHandle, NDIS_ERROR_CODE_UNSUPPORTED_CONFIGURATION, 9,
+        MTS_DIAG_MARKER, (ULONG)25, action, (ULONG)A->Paused, (ULONG)A->Halting,
+        (ULONG)0, (ULONG)0, (ULONG)0, (ULONG)0);
+}
+
 static void sky2_hw_down(PADAPTER A)
 {
     u16 ctrl;
@@ -3597,6 +3897,11 @@ static VOID MiniportHalt(NDIS_HANDLE Ctx, NDIS_HALT_ACTION Action)
     UNREFERENCED_PARAMETER(Action);
 
     InterlockedExchange(&A->Halting, 1);
+    if (A->DeviceId == 0x90d8U) {
+        MtsLogLifecycle(A, 3);
+        MtsFreeAdapter(A);
+        return;
+    }
     if (A->TimerHandle)
         NdisCancelTimerObject(A->TimerHandle);
     sky2_hw_down(A);
@@ -3611,6 +3916,7 @@ static VOID MiniportShutdown(NDIS_HANDLE Ctx, NDIS_SHUTDOWN_ACTION Action)
     UNREFERENCED_PARAMETER(Action);
     // may run at high IRQL: registers only
     InterlockedExchange(&A->Halting, 1);
+    if (A->DeviceId == 0x90d8U) return; /* no MMIO or logging at elevated IRQL */
     wr32(A, B0_IMSK, 0);
     wr8(A, B0_CTST, CS_RST_SET);
 }
@@ -3624,6 +3930,10 @@ static NDIS_STATUS MiniportPause(NDIS_HANDLE Ctx, PNDIS_MINIPORT_PAUSE_PARAMETER
     KIRQL            irql;
 
     InterlockedExchange(&A->Paused, 1);
+    if (A->DeviceId == 0x90d8U) {
+        MtsLogLifecycle(A, 1);
+        return NDIS_STATUS_SUCCESS;
+    }
     KeRaiseIrql(DISPATCH_LEVEL, &irql);
     NdisDprAcquireSpinLock(&A->TxLock);
     l = TxFlush(A, NDIS_STATUS_PAUSED);
@@ -3640,6 +3950,7 @@ static NDIS_STATUS MiniportRestart(NDIS_HANDLE Ctx, PNDIS_MINIPORT_RESTART_PARAM
     PADAPTER A = Ctx;
     UNREFERENCED_PARAMETER(P);
     InterlockedExchange(&A->Paused, 0);
+    if (A->DeviceId == 0x90d8U) MtsLogLifecycle(A, 2);
     IndicateLink(A);
     return NDIS_STATUS_SUCCESS;
 }
