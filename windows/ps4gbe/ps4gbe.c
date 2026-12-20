@@ -2547,12 +2547,15 @@ static NDIS_STATUS SetOffload(PADAPTER A, const NDIS_OFFLOAD_PARAMETERS *P, ULON
 #define MTS_BAR_BYTES 0x1000U
 
 enum mts_register {
-    MtsMacStatus = 0x04, MtsMacConfig = 0x08, MtsFilter = 0x10,
+    MtsSmi = 0x00, MtsMacStatus = 0x04, MtsMacConfig = 0x08,
+    MtsControl0C = 0x0c, MtsFilter = 0x10,
     MtsMacHigh = 0x14, MtsMacLow = 0x18,
-    MtsTxControl = 0x34, MtsRxControl = 0x38,
+    MtsConfig30 = 0x30, MtsTxControl = 0x34, MtsRxControl = 0x38,
     MtsTxCurrent = 0x3c, MtsRxCurrent = 0x40,
     MtsTxBase = 0x44, MtsRxBase = 0x48,
-    MtsIrqStatus = 0x50, MtsIrqMask = 0x54, MtsClock = 0x7c
+    MtsIrqStatus = 0x50, MtsIrqMask = 0x54, MtsConfig74 = 0x74,
+    MtsControl78 = 0x78, MtsClock = 0x7c, MtsErrorControl9C = 0x9c,
+    MtsConfigAC = 0xac
 };
 
 typedef struct _MTS_BASELINE {
@@ -2603,6 +2606,7 @@ static NDIS_STATUS MtsProbe(NDIS_HANDLE h, PNDIS_RESOURCE_LIST res)
     NDIS_STATUS st;
     MTS_BASELINE s;
     ULONG txCurrent, rxCurrent, txBase, rxBase, irqStatus, clock;
+    ULONG smi, control0c, config30, config74, control78, error9c, configAc;
 
     if (NdisMGetBusData(h, PCI_WHICHSPACE_CONFIG, 0x10, &bar0,
                         sizeof(bar0)) == sizeof(bar0))
@@ -2696,6 +2700,14 @@ static NDIS_STATUS MtsProbe(NDIS_HANDLE h, PNDIS_RESOURCE_LIST res)
     rxBase = MtsRead32(mapped, MtsRxBase);
     irqStatus = MtsRead32(mapped, MtsIrqStatus);
     clock = MtsRead32(mapped, MtsClock);
+    /* Read the inherited SMI port only; no MDIO command is sent. */
+    smi = MtsRead32(mapped, MtsSmi);
+    control0c = MtsRead32(mapped, MtsControl0C);
+    config30 = MtsRead32(mapped, MtsConfig30);
+    config74 = MtsRead32(mapped, MtsConfig74);
+    control78 = MtsRead32(mapped, MtsControl78);
+    error9c = MtsRead32(mapped, MtsErrorControl9C);
+    configAc = MtsRead32(mapped, MtsConfigAC);
     NdisMUnmapIoSpace(h, mapped, match->u.Memory.Length);
 
     /* Keep M0's stage 3 format compatible with previous captures. */
@@ -2709,6 +2721,12 @@ static NDIS_STATUS MtsProbe(NDIS_HANDLE h, PNDIS_RESOURCE_LIST res)
     /* Stage 8: inherited MAC words and Linux baseline comparison flags. */
     NdisWriteErrorLogEntry(h, NDIS_ERROR_CODE_UNSUPPORTED_CONFIGURATION, 5,
         MTS_DIAG_MARKER, (ULONG)8, s.MacHigh, s.MacLow, MtsBaselineIssues(&s));
+
+    /* Stage 13: MAC control/PHY-port observations to investigate MAC04=0.
+     * This cannot establish PHY ID or link negotiation without an MDIO transaction. */
+    NdisWriteErrorLogEntry(h, NDIS_ERROR_CODE_UNSUPPORTED_CONFIGURATION, 9,
+        MTS_DIAG_MARKER, (ULONG)13, smi, control0c, config30, config74,
+        control78, error9c, configAc);
 
     /* No independent glue-owner interface yet, so deliberately fail start
      * regardless of how closely the inherited baseline matches Linux. */
