@@ -2838,14 +2838,25 @@ done:
  * current Linux MTS2 contract (256 slots of 16 bytes in 16 KiB-aligned
  * ring extents; 256 x 0x600 byte contiguous packet pools).
  * The returned address is the NIC logical address, NOT MmGetPhysicalAddress.
- * Never publish, initialize, or retain these test buffers; freeing them
- * is safe because no DMA address is written into any hardware register.
+ * M2b initializes and verifies the unpublished MTS descriptors in CPU memory.
+ * Never publish or retain these test buffers; no DMA address is written
+ * into any hardware register.
  * The extra alignment room is part of the original allocation and is
  * always freed using the original virtual/logical address and length. */
 #define MTS_DMA_RING_BYTES 0x4000U
 #define MTS_DMA_POOL_BYTES 0x60000U
 #define MTS_DMA_BUFFER_BYTES 0x600U
 #define MTS_DMA_EXTENTS 4U
+#define MTS_DMA_SLOTS 256U
+#define MTS_DESC_COWN 0x80000000U
+#define MTS_DESC_EOR  0x40000000U
+#define MTS_DESC_TX_SENTINEL 0xffff0000U
+
+typedef struct _MTS_DESCRIPTOR {
+    ULONG Word[4];
+} MTS_DESCRIPTOR;
+/* Fixed layout on the x86-64 little-endian target. */
+typedef char MtsDescriptorSizeCheck[(sizeof(MTS_DESCRIPTOR) == 16) ? 1 : -1];
 
 typedef struct _MTS_DMA_EXTENT {
     PVOID Cpu;
@@ -2858,7 +2869,7 @@ enum mts_dma_result {
     MtsDmaOk = 0, MtsDmaPrecondition = 1, MtsDmaRegisterFailed = 2,
     MtsDmaBadAlignment = 3, MtsDmaAllocFailed = 4, MtsDmaRange = 5,
     MtsDmaFit = 6, MtsDmaOverlap = 7, MtsDmaInheritedOverlap = 8,
-    MtsDmaStateChanged = 9
+    MtsDmaStateChanged = 9, MtsDmaDescriptorMismatch = 10
 };
 
 static int MtsDmaRangeValid(ULONGLONG base, ULONG length)
@@ -2900,6 +2911,65 @@ static ULONG MtsDmaPlan(MTS_DMA_EXTENT *m, const MTS_DMA_EXTENT *previous,
                                (ULONGLONG)previous[i].Raw.QuadPart, previous[i].RawLength))
             return MtsDmaOverlap;
     m->Logical = aligned;
+    return MtsDmaOk;
+}
+
+/* Separate descriptor construction from verification so the same layout can
+ * be reused by a future, lifetime-qualified NDIS packet path. The Linux
+ * MTS2 reference (GPL-2.0-only) documents the ownership/EOR/size encoding.
+ * Call only after all four extents passed MtsDmaPlan; these pointers are
+ * entirely CPU-private, and logically aligned within their raw allocation. */
+static PUCHAR MtsDmaCpu(const MTS_DMA_EXTENT *e)
+{
+    return (PUCHAR)e->Cpu + (ULONG_PTR)(e->Logical - (ULONGLONG)e->Raw.QuadPart);
+}
+
+static void MtsPrepareDescriptors(const MTS_DMA_EXTENT *m)
+{
+    MTS_DESCRIPTOR *tx = (MTS_DESCRIPTOR *)MtsDmaCpu(&m[0]);
+    MTS_DESCRIPTOR *rx = (MTS_DESCRIPTOR *)MtsDmaCpu(&m[1]);
+    for (ULONG i = 0; i < MTS_DMA_EXTENTS; ++i)
+        NdisZeroMemory(MtsDmaCpu(&m[i]), m[i].UsableLength);
+
+    for (ULONG i = 0; i < MTS_DMA_SLOTS; ++i) {
+        ULONG eor = i == MTS_DMA_SLOTS - 1U ? MTS_DESC_EOR : 0U;
+        tx[i].Word[0] = MTS_DESC_COWN | eor;
+        tx[i].Word[2] = MTS_DESC_TX_SENTINEL;
+        rx[i].Word[1] = (ULONG)(m[3].Logical + i * MTS_DMA_BUFFER_BYTES);
+        rx[i].Word[0] = MTS_DMA_BUFFER_BYTES | eor;
+    }
+    KeMemoryBarrier();
+}
+
+/* Count verified descriptors and check all remaining bytes of ring and
+ * packet storage. Volatile reads force a CPU readback, not a DMA test.
+ * No hardware can see the RX-ready ownership bits in these buffers. */
+static ULONG MtsVerifyDescriptors(const MTS_DMA_EXTENT *m,
+                                  ULONG *txCount, ULONG *rxCount, ULONG *zeroBytes)
+{
+    const volatile MTS_DESCRIPTOR *tx = (const volatile MTS_DESCRIPTOR *)MtsDmaCpu(&m[0]);
+    const volatile MTS_DESCRIPTOR *rx = (const volatile MTS_DESCRIPTOR *)MtsDmaCpu(&m[1]);
+    *txCount = *rxCount = *zeroBytes = 0;
+    for (ULONG i = 0; i < MTS_DMA_SLOTS; ++i) {
+        ULONG eor = i == MTS_DMA_SLOTS - 1U ? MTS_DESC_EOR : 0U;
+        if (tx[i].Word[0] != (MTS_DESC_COWN | eor) || tx[i].Word[1] ||
+            tx[i].Word[2] != MTS_DESC_TX_SENTINEL || tx[i].Word[3])
+            return MtsDmaDescriptorMismatch;
+        ++*txCount;
+        if (rx[i].Word[0] != (MTS_DMA_BUFFER_BYTES | eor) ||
+            rx[i].Word[1] != (ULONG)(m[3].Logical + i * MTS_DMA_BUFFER_BYTES) ||
+            rx[i].Word[2] || rx[i].Word[3])
+            return MtsDmaDescriptorMismatch;
+        ++*rxCount;
+    }
+    for (ULONG i = 0; i < MTS_DMA_EXTENTS; ++i) {
+        const volatile UCHAR *p = MtsDmaCpu(&m[i]);
+        ULONG first = i < 2 ? MTS_DMA_SLOTS * (ULONG)sizeof(MTS_DESCRIPTOR) : 0;
+        for (ULONG j = first; j < m[i].UsableLength; ++j) {
+            if (p[j]) return MtsDmaDescriptorMismatch;
+            ++*zeroBytes;
+        }
+    }
     return MtsDmaOk;
 }
 
@@ -2965,12 +3035,21 @@ static void MtsDmaProbe(NDIS_HANDLE h, PUCHAR mapped, ULONG phyResult,
             ++allocated;
             total += e->RawLength;
         }
-        reason = MtsDmaPlan(e, m, i, txBase, rxBase, alignment);
+        reason = MtsDmaPlan(e, m, i, txBase, rxBase,
+                            alignment < sizeof(ULONG) ? (ULONG)sizeof(ULONG) : alignment);
         NdisWriteErrorLogEntry(h, NDIS_ERROR_CODE_UNSUPPORTED_CONFIGURATION, 9,
             MTS_DIAG_MARKER, (ULONG)19, i, reason, e->Raw.LowPart,
             (ULONG)e->Raw.HighPart, e->RawLength, (ULONG)e->Logical, e->UsableLength);
         if (reason != MtsDmaOk)
             break;
+    }
+    if (reason == MtsDmaOk) {
+        ULONG txCount, rxCount, zeroBytes;
+        MtsPrepareDescriptors(m);
+        reason = MtsVerifyDescriptors(m, &txCount, &rxCount, &zeroBytes);
+        NdisWriteErrorLogEntry(h, NDIS_ERROR_CODE_UNSUPPORTED_CONFIGURATION, 9,
+            MTS_DIAG_MARKER, (ULONG)21, reason, txCount, rxCount, zeroBytes,
+            (ULONG)m[0].Logical, (ULONG)m[1].Logical, (ULONG)m[3].Logical);
     }
 
 done:
@@ -2997,6 +3076,86 @@ done:
         alignment, allocated, freed, total);
     NdisWriteErrorLogEntry(h, NDIS_ERROR_CODE_UNSUPPORTED_CONFIGURATION, 9,
         MTS_DIAG_MARKER, (ULONG)20, reason, txBase, rxBase, txAfter, rxAfter, txCtrl, rxCtrl);
+}
+
+/* Read-only standard PCI capability inventory. Only read through NDIS,
+ * never write PCI command, MSI or FLR bits owned by the bus driver. A
+ * reported FLR capability is evidence for further reset-interface work,
+ * not permission to publish DMA or proof of drain. */
+enum mts_cap_result {
+    MtsCapsOk = 0, MtsCapsNoList = 1, MtsCapsReadFailed = 2,
+    MtsCapsWrongHeader = 3, MtsCapsMalformed = 4, MtsCapsNoPcie = 5
+};
+
+static int MtsReadConfigDword(NDIS_HANDLE h, ULONG off, ULONG *v)
+{
+    *v = 0xffffffffU;
+    return off <= 0xfcU && !(off & 3U) &&
+        NdisMGetBusData(h, PCI_WHICHSPACE_CONFIG, off, v, sizeof(*v)) == sizeof(*v) &&
+        *v != 0xffffffffU;
+}
+
+static void MtsPciCapabilities(NDIS_HANDLE h, ULONG pciCommand)
+{
+    ULONG reason = MtsCapsReadFailed, count = 0, off, data, id;
+    ULONG pcie = 0, pcieHeader = 0, devCaps = 0xffffffffU, devCtrlStatus = 0xffffffffU;
+    ULONG irqFlags = 0;
+    ULONGLONG seen = 0;
+
+    if (!(pciCommand & 0x00100000U)) {
+        reason = MtsCapsNoList;
+        goto done;
+    }
+    if (!MtsReadConfigDword(h, 0x0c, &data)) goto done;
+    if ((data >> 16) & 0x7fU) {
+        reason = MtsCapsWrongHeader; /* only type 0 endpoint layout */
+        goto done;
+    }
+    if (!MtsReadConfigDword(h, 0x34, &data)) goto done;
+    off = data & 0xffU;
+    if (!off) {
+        reason = MtsCapsMalformed;
+        goto done;
+    }
+    while (off) {
+        reason = MtsCapsMalformed;
+        if (off < 0x40U || off > 0xfcU || (off & 3U) ||
+            (seen & (1ULL << (off / 4U)))) goto done;
+        seen |= 1ULL << (off / 4U);
+        reason = MtsCapsReadFailed;
+        if (!MtsReadConfigDword(h, off, &data)) goto done;
+        ++count;
+        id = data & 0xffU;
+        reason = MtsCapsMalformed;
+        if (!id || id == 0xffU) goto done;
+        if (id == 0x10U) {
+            ULONG next = (data >> 8) & 0xffU;
+            if (pcie || off > 0xf4U || (next > off && next <= off + 8U) ||
+                !((data >> 16) & 0xfU)) goto done;
+            /* Mark the two PCIe device DWORDs too; a later/earlier
+             * capability header cannot alias either of them. */
+            ULONGLONG deviceWords = 6ULL << (off / 4U);
+            if (seen & deviceWords) goto done;
+            seen |= deviceWords;
+            pcie = off;
+            pcieHeader = data;
+            reason = MtsCapsReadFailed;
+            if (!MtsReadConfigDword(h, off + 4U, &devCaps) ||
+                !MtsReadConfigDword(h, off + 8U, &devCtrlStatus)) goto done;
+        } else if (id == 5U) {
+            if (irqFlags & 1U) goto done;
+            irqFlags |= 1U | ((data & 0x00010000U) ? 2U : 0U);
+        } else if (id == 0x11U) {
+            if (irqFlags & 4U) goto done;
+            irqFlags |= 4U | ((data & 0x80000000U) ? 8U : 0U);
+        }
+        off = (data >> 8) & 0xffU;
+    }
+    reason = pcie ? MtsCapsOk : MtsCapsNoPcie;
+done:
+    NdisWriteErrorLogEntry(h, NDIS_ERROR_CODE_UNSUPPORTED_CONFIGURATION, 9,
+        MTS_DIAG_MARKER, (ULONG)22, reason, count, pcie, pcieHeader,
+        devCaps, devCtrlStatus, irqFlags);
 }
 
 /* Baikal owns a 4 KiB resource, not the Sky2 register aperture.
@@ -3137,8 +3296,10 @@ static NDIS_STATUS MtsProbe(NDIS_HANDLE h, PNDIS_RESOURCE_LIST res)
     ULONG phyResult = MtsPhyProbe(h, (PUCHAR)mapped, &s, barAddress, pciCommand, pciClass, clock, smi);
     /* Keep M0/M1 passive refusal unchanged. Only a successful PHY test
      * can reach the unpublished NDIS common-buffer qualification. */
-    if (phyResult == MtsPhyOk)
+    if (phyResult == MtsPhyOk) {
+        MtsPciCapabilities(h, pciCommand);
         MtsDmaProbe(h, (PUCHAR)mapped, phyResult, txBase, rxBase);
+    }
     NdisMUnmapIoSpace(h, mapped, match->u.Memory.Length);
 
     /* No independent glue-owner interface yet, so deliberately fail start
