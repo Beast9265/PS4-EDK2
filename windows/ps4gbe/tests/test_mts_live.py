@@ -23,6 +23,7 @@ typedef void *PVOID;
 #define RtlFillMemory(p,n,v) memset(p,v,n)
 #define RtlCopyMemory(p,s,n) memcpy(p,s,n)
 #define KeMemoryBarrier() __sync_synchronize()
+#define MTS_NET_TX_LIMIT 128U
 #define READ_REGISTER_ULONG(p) (*(p))
 '''
 case=r'''
@@ -47,7 +48,7 @@ int main(void) {
         ULONG slot=i%256, eor=slot==255?TX_EOR:0, n=i%2?1514:42,length=0;
         volatile TX_DESC *tx=&l.Tx.Ring[slot],*rx=&l.Rx.Ring[slot];
         assert(LiveSubmit(&l,frame,n,i)==1);
-        assert(LiveSubmit(&l,frame,60,i)==0);
+        assert(l.TxCount==1);
         assert(!LiveRetire(&l));
         assert(tx->Word[1]==l.Tx.PoolBus+slot*1536);
         assert(!memcmp(l.Tx.Pool+slot*1536,frame,n));
@@ -61,6 +62,42 @@ int main(void) {
         assert(rx->Word[0]==(eor|1536));
     }
     assert(l.Submitted==600&&l.Completed==600&&l.RxGood==600);
+    /* Fill the whole in-flight window and retire only a completed prefix,
+     * including wrap through descriptor 255. Do not reclaim COWN without
+     * valid writeback; refuse overwriting an outstanding slot. */
+    for(ULONG round=0;round<15;++round) {
+        ULONG tail=l.TxTail;
+        for(ULONG j=0;j<MTS_NET_TX_LIMIT;++j) {
+            assert(LiveSubmit(&l,frame,1514,100+round)==1);
+        }
+        assert(l.TxCount==128&&LiveSubmit(&l,frame,42,100)==0);
+        assert(LiveTimedOut(&l,10000200ULL));
+        assert(!LiveTimedOut(&l,200));
+        volatile TX_DESC *later=&l.Tx.Ring[(tail+1)%256];
+        later->Word[0]|=TX_COWN; later->Word[2]=0;
+        assert(!LiveRetire(&l));
+        volatile TX_DESC *first=&l.Tx.Ring[tail];
+        first->Word[0]|=TX_COWN; first->Word[2]=TX_SENTINEL;
+        assert(!LiveRetire(&l));
+        first->Word[2]=0;
+        assert(LiveRetire(&l)==1&&LiveRetire(&l)==1);
+        for(ULONG j=2;j<MTS_NET_TX_LIMIT;++j) {
+            ULONG slot=(tail+j)%256;
+            l.Tx.Ring[slot].Word[0]|=TX_COWN;
+            l.Tx.Ring[slot].Word[2]=0;
+            assert(LiveRetire(&l)==1);
+        }
+        assert(!l.TxCount&&l.TxHead==l.TxTail&&LiveLedgerValid(&l));
+    }
+    assert(l.Submitted==2520&&l.Completed==2520);
+    l.Completed=l.Submitted=0xfffffffeU;
+    for(ULONG j=0;j<3;++j) {
+        ULONG i=l.TxHead;
+        assert(LiveSubmit(&l,frame,60,100)==1);
+        l.Tx.Ring[i].Word[0]|=TX_COWN; l.Tx.Ring[i].Word[2]=0;
+        assert(LiveRetire(&l)==1);
+    }
+    assert(l.Completed==1&&l.Submitted==1&&LiveLedgerValid(&l));
     ULONG slot=l.RxSlot,len;
     volatile TX_DESC *r=&l.Rx.Ring[slot];
     r->Word[0]=0xb100003c;
@@ -72,13 +109,14 @@ int main(void) {
     assert(LiveSubmit(&l,frame,0xffffffffU,0)==-2);
     frame[12]=8;
     assert(LiveSubmit(&l,frame,60,0)==1);
-    volatile TX_DESC *t=&l.Tx.Ring[l.TxSlot];
+    volatile TX_DESC *t=&l.Tx.Ring[l.TxTail];
     t->Word[0]|=TX_COWN;t->Word[1]^=4;t->Word[2]=0;
-    assert(LiveRetire(&l)==-1&&l.TxLength==60);
-    puts("M7 native ring core: 600 TX/RX, wrap, padding, ownership, CRC drops, VLAN/oversize and invalid-address rejection passed");
+    assert(LiveRetire(&l)==-1&&l.TxLength[l.TxTail]==60);
+    puts("M8 ring core: 2523 TX, 600 RX, full 128-slot batches, prefix retirement, counter/ring wrap, timeout, VLAN/CRC/address rejection passed");
 }
 '''
 with tempfile.TemporaryDirectory() as d:
     p=Path(d)/'test.c'; p.write_text(shim+const+rx+plan+mmio+core+case)
     subprocess.run([os.environ.get('CC','cc'),'-std=c11','-Wall','-Wextra','-Werror','-O2',str(p),'-o',str(Path(d)/'test')],check=True)
     subprocess.run([str(Path(d)/'test')],check=True)
+
