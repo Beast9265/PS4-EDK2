@@ -2542,7 +2542,8 @@ static NDIS_STATUS SetOffload(PADAPTER A, const NDIS_OFFLOAD_PARAMETERS *P, ULON
 /* Baikal MTS backend, M1 observation only. Hardware facts from the
  * Linux MTS2 baseline (meerzulee/linux-psx, 6.18-baikal-mts2) and
  * Gcsman110/ps4-mts-linux-driver's baikal-gbe-register-map.md.
- * No MAC/PHY/glue writes or DMA publication are permitted here. */
+ * M1a: only fixed SMI read transactions; no PHY data, MAC state, glue
+ * or DMA writes are permitted here. */
 #define MTS_DIAG_MARKER 0x4D545330UL
 #define MTS_BAR_BYTES 0x1000U
 
@@ -2590,6 +2591,144 @@ static ULONG MtsBaselineIssues(const MTS_BASELINE *s)
 static ULONG MtsRead32(PUCHAR mapped, enum mts_register reg)
 {
     return READ_REGISTER_ULONG((volatile ULONG *)(mapped + reg));
+}
+
+/* PHY0 read-only transactions, following the Linux MTS2 SMI protocol.
+ * The only MMIO write target is SMI00: W1C completion, a Clause 22 read,
+ * or the fixed Clause 45 address/read pair for MMD30 register 0x0147.
+ * No PHY data writes, no MAC/control/IRQ/ring writes, no DMA.
+ * This probe runs synchronously during miniport initialization, before
+ * any timer, other MDIO user or NDIS packet path exists. */
+#define MTS_SMI_DONE 0x8000UL
+#define MTS_SMI_BUSY 0x6000UL
+#define MTS_PHY_UNKNOWN 0xffffffffUL
+
+enum mts_phy_result {
+    MtsPhyOk = 0,
+    MtsPhyUnsafeBaseline = 1,
+    MtsPhyWrongIrql = 2,
+    MtsPhyBusError = 3,
+    MtsPhyBusy = 4,
+    MtsPhyClearFailed = 5,
+    MtsPhyTimeout = 6,
+    MtsPhyBadCompletion = 7,
+    MtsPhyRereadFailed = 8,
+    MtsPhyUnknownId = 9,
+    MtsPhyUnexpectedPageOrControl = 10,
+    MtsPhyInvalidCommand = 11
+};
+
+static ULONG MtsMdioReadPhase(PUCHAR mapped, ULONG command, ULONG *value,
+                             ULONG *last)
+{
+    ULONG raw;
+    *value = MTS_PHY_UNKNOWN;
+    /* A closed allowlist rules out all PHY data-write commands. */
+    switch (command) {
+    case 0x4200UL: case 0x4300UL: case 0x5f00UL:
+    case 0x4000UL: case 0x4100UL:
+    case 0x01471e20UL: case 0x00001ee0UL:
+        break;
+    default:
+        return MtsPhyInvalidCommand;
+    }
+    raw = *last = MtsRead32(mapped, MtsSmi);
+    if (raw == MTS_PHY_UNKNOWN)
+        return MtsPhyBusError;
+    if (raw & MTS_SMI_BUSY)
+        return MtsPhyBusy;
+
+    WRITE_REGISTER_ULONG((volatile ULONG *)(mapped + MtsSmi), MTS_SMI_DONE);
+    raw = *last = MtsRead32(mapped, MtsSmi);
+    if (raw == MTS_PHY_UNKNOWN || (raw & (MTS_SMI_DONE | MTS_SMI_BUSY)))
+        return MtsPhyClearFailed;
+    WRITE_REGISTER_ULONG((volatile ULONG *)(mapped + MtsSmi), command);
+
+    /* Init runs at PASSIVE_LEVEL. No unbounded spins or IRQL elevation.
+     * First sample immediately, then up to ten nominal 1 ms sleeps
+     * (Windows scheduling can lengthen them). On timeout do not retry
+     * or submit any later command. */
+    for (ULONG attempt = 0; ; ++attempt) {
+        raw = *last = MtsRead32(mapped, MtsSmi);
+        if (raw == MTS_PHY_UNKNOWN)
+            return MtsPhyBusError;
+        if (raw & MTS_SMI_DONE)
+            break;
+        if (attempt == 10)
+            return MtsPhyTimeout;
+        NdisMSleep(1000);
+    }
+    if (raw & MTS_SMI_BUSY)
+        return MtsPhyBadCompletion;
+    /* The native Clause 45 read uses a second completed data sample. */
+    if (command == 0x00001ee0UL) {
+        raw = *last = MtsRead32(mapped, MtsSmi);
+        if (raw == MTS_PHY_UNKNOWN || !(raw & MTS_SMI_DONE) ||
+            (raw & MTS_SMI_BUSY))
+            return MtsPhyRereadFailed;
+    }
+    *value = raw >> 16;
+    return MtsPhyOk;
+}
+
+static void MtsPhyProbe(NDIS_HANDLE h, PUCHAR mapped, const MTS_BASELINE *s,
+                        ULONGLONG barAddress, ULONG pciCommand, ULONG pciClass,
+                        ULONG clock, ULONG smi)
+{
+    ULONG id2 = MTS_PHY_UNKNOWN, id3 = MTS_PHY_UNKNOWN;
+    ULONG page = MTS_PHY_UNKNOWN, bmcr = MTS_PHY_UNKNOWN;
+    ULONG mmd = MTS_PHY_UNKNOWN, bmsr1 = MTS_PHY_UNKNOWN, bmsr2 = MTS_PHY_UNKNOWN;
+    ULONG scratch, raw = smi, step = 0, reason, macAfter = s->MacStatus;
+
+    /* Only the hardware-backed CUH-2002B baseline is eligible:
+     * exact BAR, configuration, idle mask, ring controls and 25 MHz clock.
+     * A previously observed zero glue gate is not a live DMA contract;
+     * this step does not touch the glue device or enable either engine. */
+    if (barAddress != 0xc2000000ULL || (pciCommand & 0xffffU) != 0x0546U ||
+        pciClass != 0x08800100U || clock != 0x017d7840U ||
+        MtsBaselineIssues(s) || s->IrqMask != 0x1018U) {
+        reason = MtsPhyUnsafeBaseline;
+        goto done;
+    }
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        reason = MtsPhyWrongIrql;
+        goto done;
+    }
+    /* Recheck controls immediately before the first SMI write. */
+    if (MtsRead32(mapped, MtsTxControl) || MtsRead32(mapped, MtsRxControl)) {
+        reason = MtsPhyUnsafeBaseline;
+        goto done;
+    }
+
+#define MTS_PHY_PHASE(number, command, destination) do { \
+        step = (number); \
+        reason = MtsMdioReadPhase(mapped, (command), &(destination), &raw); \
+        if (reason != MtsPhyOk) goto done; \
+    } while (0)
+    MTS_PHY_PHASE(1, 0x4200UL, id2);
+    MTS_PHY_PHASE(2, 0x4300UL, id3);
+    if (id2 != 0x03a2U || id3 != 0x9441U) {
+        reason = MtsPhyUnknownId;
+        goto done;
+    }
+    MTS_PHY_PHASE(3, 0x5f00UL, page);
+    MTS_PHY_PHASE(4, 0x4000UL, bmcr);
+    if (page != 0 || bmcr != 0x1040U) {
+        reason = MtsPhyUnexpectedPageOrControl;
+        goto done;
+    }
+    MTS_PHY_PHASE(5, 0x01471e20UL, scratch);
+    MTS_PHY_PHASE(6, 0x00001ee0UL, mmd);
+    MTS_PHY_PHASE(7, 0x4100UL, bmsr1);
+    MTS_PHY_PHASE(8, 0x4100UL, bmsr2);
+    macAfter = MtsRead32(mapped, MtsMacStatus);
+#undef MTS_PHY_PHASE
+done:
+    /* 0xffffffff means not sampled; 16-bit 0xffff is a real bus sample. */
+    NdisWriteErrorLogEntry(h, NDIS_ERROR_CODE_UNSUPPORTED_CONFIGURATION, 9,
+        MTS_DIAG_MARKER, (ULONG)14, reason, step, id2, id3, page, bmcr, raw);
+    NdisWriteErrorLogEntry(h, NDIS_ERROR_CODE_UNSUPPORTED_CONFIGURATION, 9,
+        MTS_DIAG_MARKER, (ULONG)15, reason, step, mmd, bmsr1, bmsr2, macAfter, raw);
 }
 
 /* Baikal owns a 4 KiB resource, not the Sky2 register aperture.
@@ -2708,7 +2847,6 @@ static NDIS_STATUS MtsProbe(NDIS_HANDLE h, PNDIS_RESOURCE_LIST res)
     control78 = MtsRead32(mapped, MtsControl78);
     error9c = MtsRead32(mapped, MtsErrorControl9C);
     configAc = MtsRead32(mapped, MtsConfigAC);
-    NdisMUnmapIoSpace(h, mapped, match->u.Memory.Length);
 
     /* Keep M0's stage 3 format compatible with previous captures. */
     NdisWriteErrorLogEntry(h, NDIS_ERROR_CODE_UNSUPPORTED_CONFIGURATION, 8,
@@ -2727,6 +2865,9 @@ static NDIS_STATUS MtsProbe(NDIS_HANDLE h, PNDIS_RESOURCE_LIST res)
     NdisWriteErrorLogEntry(h, NDIS_ERROR_CODE_UNSUPPORTED_CONFIGURATION, 9,
         MTS_DIAG_MARKER, (ULONG)13, smi, control0c, config30, config74,
         control78, error9c, configAc);
+
+    MtsPhyProbe(h, (PUCHAR)mapped, &s, barAddress, pciCommand, pciClass, clock, smi);
+    NdisMUnmapIoSpace(h, mapped, match->u.Memory.Length);
 
     /* No independent glue-owner interface yet, so deliberately fail start
      * regardless of how closely the inherited baseline matches Linux. */
