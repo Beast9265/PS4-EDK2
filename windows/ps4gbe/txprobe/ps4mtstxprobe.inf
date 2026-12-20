@@ -5,7 +5,7 @@ Class=System
 ClassGuid={4d36e97d-e325-11ce-bfc1-08002be10318}
 Provider=%Mfg%
 CatalogFile=ps4mtstxprobe.cat
-DriverVer=12/20/2026,1.0.0.12
+DriverVer=12/20/2026,1.0.0.13
 PnpLockdown=1
 
 [DestinationDirs]
@@ -42,7 +42,7 @@ AddReg=TxProbe.Arm
 
 [TxProbe.Arm]
 ; Do not arm through installation. Explicitly set this once after confirming the driver.
-HKR,Parameters,RunTxOnce,0x00010003,0
+HKR,Parameters,,0x00000010
 
 [TxProbe.EventLog]
 AddReg=TxProbe.EventLog.Reg
