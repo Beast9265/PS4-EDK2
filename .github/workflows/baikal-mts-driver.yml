@@ -13,7 +13,18 @@ permissions:
   contents: read
 
 jobs:
+  probe-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Test actual MTS probe with read-only mock hardware
+        run: python3 windows/ps4gbe/tests/test_mts_probe.py
+
   ethernet:
+    needs: probe-tests
     runs-on: windows-2025
     timeout-minutes: 30
     env:
@@ -22,6 +33,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+
+      - name: Test diagnostics decoder
+        shell: pwsh
+        run: ./windows/ps4gbe/Collect-MtsProbe.ps1 -SelfTest
 
       - uses: actions/cache@v4
         with:
@@ -78,6 +93,7 @@ jobs:
           New-Item -ItemType Directory -Path "$dest/ps4gbe", "$dest/symbols" -Force | Out-Null
           Copy-Item windows/ps4gbe/out/ps4gbe.sys, windows/ps4gbe/ps4gbe.inf, windows/ps4gbe/install.ps1, windows/ps4gbe/install.cmd "$dest/ps4gbe/"
           Copy-Item windows/ps4gbe/out/ps4gbe.pdb "$dest/symbols/"
+          Copy-Item windows/ps4gbe/Collect-MtsProbe.ps1, windows/ps4gbe/MTS-DEVELOPMENT.md "$dest/"
           @(
             "Commit: $env:GITHUB_SHA"
             "Run: $env:GITHUB_RUN_ID"
