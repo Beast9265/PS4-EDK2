@@ -1,0 +1,133 @@
+name: Baikal GPU G1 - CDD shadow compatibility
+on:
+  push:
+    branches: [baikal-gpu-bringup]
+    paths: ['.github/workflows/baikal-gpu-kernel.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  kernel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      WDK_VER: 10.0.26100.6584
+      PS4_BASE: d3acf453707f673574f8ff3c4eb69b9da1cf4a61
+      AMD_BASE: d58af2be9cc84e4f09ebdc28d1f7a3573ba4ae9e
+    steps:
+      - name: Checkout pinned PS4 GPU port
+        uses: actions/checkout@v4
+        with:
+          repository: NarYuki/PS4-EDK2
+          ref: d3acf453707f673574f8ff3c4eb69b9da1cf4a61
+          path: upstream-ps4
+          persist-credentials: false
+          sparse-checkout: |
+            windows/ps4gpu
+            windows/tools
+      - name: LLVM toolchain
+        run: |
+          set -euxo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y clang-18 lld-18 unzip
+          mkdir -p "$RUNNER_TEMP/llvm-bin"
+          ln -s "$(command -v clang-cl-18)" "$RUNNER_TEMP/llvm-bin/clang-cl"
+          ln -s "$(command -v lld-link-18)" "$RUNNER_TEMP/llvm-bin/lld-link"
+          echo "$RUNNER_TEMP/llvm-bin" >> "$GITHUB_PATH"
+      - uses: actions/cache@v4
+        with:
+          path: ~/wdk
+          key: baikal-gpu-linux-wdk-${{ env.WDK_VER }}
+      - name: WDK / SDK
+        run: |
+          set -euxo pipefail
+          root="$HOME/wdk"
+          if [ ! -f "$root/.ready-$WDK_VER" ]; then
+            mkdir -p "$root"
+            for p in microsoft.windows.wdk.x64 microsoft.windows.sdk.cpp; do
+              curl -fSL --retry 3 "https://api.nuget.org/v3-flatcontainer/$p/$WDK_VER/$p.$WDK_VER.nupkg" -o "$RUNNER_TEMP/$p.zip"
+              mkdir -p "$root/$p"
+              unzip -qo "$RUNNER_TEMP/$p.zip" -d "$root/$p"
+              for k in Include Lib; do
+                d="$root/$p/c/$k"
+                if [ -d "$d" ] && [ ! -d "$d/10.0.26100.0" ]; then
+                  v=$(find "$d" -maxdepth 1 -mindepth 1 -type d -name '10.*' -print -quit)
+                  test -n "$v"
+                  mv "$v" "$d/10.0.26100.0"
+                fi
+              done
+            done
+            ki="$root/microsoft.windows.wdk.x64/c/Include/10.0.26100.0"
+            si="$root/microsoft.windows.sdk.cpp/c/Include/10.0.26100.0"
+            python3 upstream-ps4/windows/tools/wdk-fixcase.py "$ki/km" "$ki/km/crt" "$ki/shared" "$si/shared" "$si/um"
+            touch "$root/.ready-$WDK_VER"
+          fi
+          clang-cl --version
+          lld-link --version
+      - name: Apply PS4 port and restore original Win11 CDD shadow allocation
+        shell: bash
+        run: |
+          set -euxo pipefail
+          export AMDGPU_WDDM="$RUNNER_TEMP/amdgpu-wddm"
+          export WDK="$HOME/wdk"
+          git init -q "$AMDGPU_WDDM"
+          git -C "$AMDGPU_WDDM" fetch --depth=1 https://github.com/NarYuki/amdgpu-wddm.git "$AMD_BASE"
+          git -C "$AMDGPU_WDDM" checkout -q --detach FETCH_HEAD
+          cd upstream-ps4/windows/ps4gpu
+          bash build.sh --apply
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+          root = Path(os.environ["AMDGPU_WDDM"])
+          admission = (root / "driver/kmd/gdi_admission.h").read_text()
+          assert "Protected local-memory locks can reach Rotate without a process heap on 26100." in admission
+          assert "R->Kind == BC250_STDALLOC_SHADOW && R->OsBuild >= 26100" in admission
+          p = root / "driver/kmd/wddm.c"
+          s = p.read_text()
+          old = """    // Liverpool (liverpool.h): the shadow in local memory, where the CPU present (WddmPresentBlit) can read it as one
+              // contiguous VRAM range; the 24H2 aperture placement exists for the GPU present, which this device does not use.
+              if (wddm != NULL && wddm->Device != NULL && wddm->Device->Liverpool) request.OsBuild = 0;"""
+          assert s.count(old) == 1, "PS4 port changed: inspect before building"
+          s = s.replace(old, """    // Baikal G1: preserve the upstream 24H2 shadow allocation workaround (BD-135).
+              // Keep the actual OS build; protected local locks can crash VidMm::Rotate.
+              // Diagnostic: the existing CPU blit still refuses non-local source pages.""")
+          p.write_text(s)
+          PY
+          git -C "$AMDGPU_WDDM" diff --check
+          git -C "$AMDGPU_WDDM" diff > "$RUNNER_TEMP/baikal-g1.patch"
+          cat "$RUNNER_TEMP/baikal-g1.patch"
+          git -C "$AMDGPU_WDDM" add driver/kmd/wddm.c
+          git -C "$AMDGPU_WDDM" -c user.name=Baikal-CI -c user.email=baikal-ci@localhost commit -m "Liverpool: restore Win11 CDD shadow aperture policy"
+          bash build.sh --patch
+          bash build.sh --kernel-only
+      - name: Stage unsigned kernel overlay, matching INF and source patch
+        shell: bash
+        run: |
+          set -euxo pipefail
+          base=upstream-ps4/windows/ps4gpu
+          mkdir -p G1
+          cp "$base/out/ps4gpu.sys" "$base/out/ps4gpu.pdb" G1/
+          cp "$RUNNER_TEMP/baikal-g1.patch" G1/
+          cp "$base/patches/ps4-liverpool.patch" G1/
+          cp "$RUNNER_TEMP/amdgpu-wddm/NOTICE" G1/NOTICE
+          cp "$RUNNER_TEMP/amdgpu-wddm/LICENSE.md" G1/LICENSE.md
+          python3 - <<'PY'
+          from pathlib import Path
+          root = Path("upstream-ps4/windows/ps4gpu")
+          out = Path("G1")
+          inf = (root / "ps4gpu.inf").read_text()
+          old = "12/19/2026,1.0.2.0"
+          assert inf.count(old) == 1 and inf.count("@STATE_DEFAULTS@") == 1
+          import os
+          defaults = (Path(os.environ["RUNNER_TEMP"]) / "amdgpu-wddm/driver/state/defaults.generated.inf").read_text()
+          assert "[AmdgpuStateDefaults]" in defaults
+          inf = inf.replace(old, "12/21/2026,1.0.2.1").replace("@STATE_DEFAULTS@", defaults.rstrip("\n"))
+          (out / "ps4gpu.inf").write_bytes(inf.replace("\n", "\r\n").encode("utf-8"))
+          PY
+          printf 'PS4-EDK2 %s\namdgpu-wddm %s\nBaikal G1: restore CDD shadow aperture policy.\nDiagnostic only. Existing CPU blit has no system-memory source path.\nUse original 1.0.2.0 UMD files; sign a NEW copy of that package locally.\nNo firmware, Ethernet, CKS or UMD changes.\n' "$PS4_BASE" "$AMD_BASE" > G1/BUILD.txt
+          (cd G1; sha256sum ps4gpu.sys ps4gpu.inf > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PS4-GPU-G1-Shadow-Compatibility
+          path: G1/
+          if-no-files-found: error
