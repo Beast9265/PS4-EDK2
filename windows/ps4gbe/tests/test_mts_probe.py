@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host tests of actual MTS observations and allowlisted PHY reads and one qualified restore."""
+"""Host tests of actual MTS observations and allowlisted PHY reads, one qualified restore and unpublished DMA allocations."""
 import os
 from pathlib import Path
 import subprocess
@@ -20,10 +20,19 @@ typedef uint32_t ULONG;
 typedef int32_t LONG;
 typedef int64_t LONGLONG;
 typedef uint64_t ULONGLONG;
-typedef void *PVOID, *NDIS_HANDLE;
+typedef void *PVOID, *NDIS_HANDLE, *PDEVICE_OBJECT, *PSCATTER_GATHER_LIST;
+typedef void VOID;
+typedef uintptr_t ULONG_PTR;
+typedef void MINIPORT_PROCESS_SG_LIST(PDEVICE_OBJECT,PVOID,PSCATTER_GATHER_LIST,PVOID);
+#define TRUE 1
+#define UNREFERENCED_PARAMETER(x) (void)(x)
 typedef unsigned char *PUCHAR;
 typedef int NDIS_STATUS;
-typedef union { LONGLONG QuadPart; struct {ULONG LowPart; LONG HighPart;}; } PHYSICAL_ADDRESS;
+typedef union { LONGLONG QuadPart; struct {ULONG LowPart; LONG HighPart;}; } PHYSICAL_ADDRESS, NDIS_PHYSICAL_ADDRESS;
+typedef struct { struct { unsigned Type,Revision,Size; } Header; ULONG Flags, MaximumPhysicalMapping; MINIPORT_PROCESS_SG_LIST *ProcessSGListHandler; ULONG ScatterGatherListSize; } NDIS_SG_DMA_DESCRIPTION;
+#define NDIS_OBJECT_TYPE_SG_DMA_DESCRIPTION 1
+#define NDIS_SG_DMA_DESCRIPTION_REVISION_1 1
+#define NDIS_SIZEOF_SG_DMA_DESCRIPTION_REVISION_1 sizeof(NDIS_SG_DMA_DESCRIPTION)
 typedef struct { unsigned Type, Flags; union { struct {PHYSICAL_ADDRESS Start; ULONG Length;} Memory;} u;} CM_PARTIAL_RESOURCE_DESCRIPTOR, *PCM_PARTIAL_RESOURCE_DESCRIPTOR;
 typedef struct { ULONG Count; CM_PARTIAL_RESOURCE_DESCRIPTOR PartialDescriptors[4];} NDIS_RESOURCE_LIST, *PNDIS_RESOURCE_LIST;
 #define CmResourceTypeMemory 3
@@ -35,8 +44,11 @@ typedef struct { ULONG Count; CM_PARTIAL_RESOURCE_DESCRIPTOR PartialDescriptors[
 #define NDIS_ERROR_CODE_RESOURCE_CONFLICT 10
 #define NDIS_ERROR_CODE_UNSUPPORTED_CONFIGURATION 11
 static ULONG regs[1024], pci[64];
-static unsigned reads, maps, unmaps, fail_off, map_mode, stage_count[18], lastissues, lastBarHigh, lastBarValid;
-static ULONG phy_log[4][7];
+static unsigned reads, maps, unmaps, fail_off, map_mode, stage_count[21], lastissues, lastBarHigh, lastBarValid;
+static ULONG phy_log[4][7], dma_log[3][7];
+static unsigned dma_mode, dma_registered, dma_deregistered, dma_alloc_calls, dma_allocated, dma_freed;
+static ULONG dma_lengths[4]; static ULONGLONG dma_raw[4];
+static _Alignas(4096) unsigned char dma_tokens[4][4096];
 static ULONG phy_values[14], smi_expected[]={0x4200,0x4300,0x5f00,0x4000,0x01471e20,0x1ee0,0x4100,0x4100,0x01471e20,0x1e60,0x01471e20,0x1ee0,0x4100,0x4100};
 static unsigned smi_writes, smi_calls, smi_mode, smi_reads, sleeps, test_irql;
 static unsigned data_writes, link_waits, link_delay, post_index, fail_write;
@@ -97,18 +109,52 @@ static void NdisMSleep(ULONG us) {
     assert(us==1000); ++sleeps;
     if(smi_mode==5) regs[0]=(phy_values[post_index]<<16)|0x8000;
 }
+/* Only allocate/register/free in this mock. Pointers are tokens, not
+ * DMA-capable memory; touching the allocation would be an error in M2a. */
+static NDIS_STATUS NdisMRegisterScatterGatherDma(NDIS_HANDLE h, NDIS_SG_DMA_DESCRIPTION *desc, NDIS_HANDLE *handle) {
+    (void)h; ++dma_registered;
+    assert(desc->Header.Type==1 && desc->Header.Revision==1 && desc->Flags==0 && desc->MaximumPhysicalMapping==0x600 && desc->ProcessSGListHandler);
+    if (dma_mode==2) { *handle=NULL; return 3; }
+    *handle=(void*)dma_tokens; desc->ScatterGatherListSize=128; return 0;
+}
+static ULONG NdisMGetDmaAlignment(NDIS_HANDLE h) { (void)h; return dma_mode==3 ? 3 : (dma_mode==10 ? 0x400 : 64); }
+static void NdisMAllocateSharedMemory(NDIS_HANDLE h, ULONG n, int cached, PVOID *cpu, NDIS_PHYSICAL_ADDRESS *pa) {
+    (void)h; assert(cached==1 && dma_registered==1 && dma_alloc_calls<4);
+    unsigned i=dma_alloc_calls++;
+    assert(n==(i<2?0x8000:0x61000)); 
+    if(dma_mode==4 && i==2) { *cpu=NULL; pa->QuadPart=0; return; }
+    ULONGLONG base=0x20001000ULL+i*0x100000ULL;
+    if(dma_mode==5 && i==0) base=0x100000000ULL;
+    if(dma_mode==6 && i==1) base=dma_raw[0]+0x1000;
+    if(dma_mode==7 && i==0) base=0x10001000ULL;
+    if(dma_mode==8 && i==0) base=0xfffff000ULL;
+    if(dma_mode==9 && i==0) base+=1;
+    dma_lengths[i]=n; dma_raw[i]=base;
+    *cpu=dma_tokens[i]; pa->QuadPart=base; ++dma_allocated;
+}
+static void NdisMFreeSharedMemory(NDIS_HANDLE h, ULONG n, int cached, PVOID cpu, NDIS_PHYSICAL_ADDRESS pa) {
+    (void)h; assert(cached==1 && dma_allocated>dma_freed && !dma_deregistered);
+    unsigned i=dma_allocated-1-dma_freed;
+    assert(cpu==(void*)dma_tokens[i] && n==dma_lengths[i] && (ULONGLONG)pa.QuadPart==dma_raw[i]);
+    ++dma_freed;
+}
+static void NdisMDeregisterScatterGatherDma(NDIS_HANDLE d) {
+    assert(d==(void*)dma_tokens && dma_allocated==dma_freed); ++dma_deregistered;
+    if(dma_mode==11) regs[0x44/4]+=0x4000; /* injected external modification */
+}
 static void NdisWriteErrorLogEntry(NDIS_HANDLE h, int err, ULONG n, ...) {
     (void)h; (void)err; va_list v; va_start(v,n);
     /* Marker has type unsigned long in the host test, Windows ULONG on target. */
     assert(va_arg(v,unsigned long)==0x4d545330UL); ULONG stage=va_arg(v,ULONG);
-    assert(stage>=1 && stage<=17); ++stage_count[stage];
-    const unsigned expected[]={0,3,3,8,4,7,8,7,5,7,0,0,0,9,9,9,9,9}; assert(n==expected[stage]);
+    assert(stage>=1 && stage<=20); ++stage_count[stage];
+    const unsigned expected[]={0,3,3,8,4,7,8,7,5,7,0,0,0,9,9,9,9,9,9,9,9}; assert(n==expected[stage]);
     for (ULONG i=2;i<n;i++) {
         ULONG x=va_arg(v,ULONG);
         if(stage==8 && i==4) lastissues=x;
         if(stage==9 && i==5) lastBarHigh=x;
         if(stage==9 && i==6) lastBarValid=x;
-        if(stage>=14) phy_log[stage-14][i-2]=x;
+        if(stage>=14 && stage<=17) phy_log[stage-14][i-2]=x;
+        if(stage>=18) dma_log[stage-18][i-2]=x;
     }
     va_end(v);
 }
@@ -119,7 +165,8 @@ static void setup(void) {
     maps=unmaps=reads=map_mode=lastissues=lastBarHigh=lastBarValid=0; fail_off=~0U;
     smi_writes=smi_calls=smi_mode=smi_reads=sleeps=test_irql=0;
     data_writes=link_waits=post_index=fail_write=0; link_delay=1;
-    memset(phy_log,0,sizeof phy_log);
+    memset(phy_log,0,sizeof phy_log); memset(dma_log,0,sizeof dma_log);
+    dma_mode=dma_registered=dma_deregistered=dma_alloc_calls=dma_allocated=dma_freed=0;
     expectedPa=0xc2000000ULL;
     pci[0x10/4]=0xc2000000U; pci[4/4]=0x0546; pci[8/4]=0x02000000;
     r=(NDIS_RESOURCE_LIST){0}; r.Count=1; r.PartialDescriptors[0].Type=3;
@@ -133,6 +180,10 @@ static void phy_setup(void) {
     regs[0]=0x79498100; regs[0x7c/4]=0x017d7840;
     ULONG samples[]={0x03a2,0x9441,0,0x1040,0,0x10,0x7969,0x7969,0,0,0,0,0x7969,0x796d};
     memcpy(phy_values,samples,sizeof samples);
+}
+static void dma_setup(unsigned mode) {
+    phy_setup(); dma_mode=mode;
+    regs[0x44/4]=0x10000000; regs[0x48/4]=0x10004000;
 }
 int main(void) {
     setup(); assert(MtsProbe(NULL,&r)==3 && maps==1 && unmaps==1 && reads==21 && lastissues==0);
@@ -190,7 +241,27 @@ int main(void) {
     phy_setup(); link_delay=999; phy_values[13]=0x7969; assert(MtsProbe(NULL,&r)==3 && data_writes==1 && link_waits==20 && phy_log[2][0]==0 && phy_log[2][5]==0xb18 && phy_log[3][2]==0x7969);
     phy_setup(); phy_values[13]=0xffff; assert(MtsProbe(NULL,&r)==3 && data_writes==1 && phy_log[2][0]==14);
     phy_setup(); phy_values[0]=0xffff; assert(MtsProbe(NULL,&r)==3 && stage_count[16]==0 && data_writes==0);
-    puts("MTS probe tests: 47 passed");
+    /* M2a: NDIS 32-bit registration, alignment, cleanup and refusal. */
+    dma_setup(1); assert(MtsProbe(NULL,&r)==3 && dma_registered==1 && dma_allocated==4 && dma_freed==4 && dma_deregistered==1 && dma_log[0][0]==0 && dma_log[0][4]==4 && dma_log[0][5]==4 && stage_count[19]==4 && unmaps==1);
+    assert(dma_log[2][1]==0x10000000 && dma_log[2][3]==0x10000000 && dma_log[2][2]==dma_log[2][4]);
+    dma_setup(2); assert(MtsProbe(NULL,&r)==3 && dma_log[0][0]==2 && dma_allocated==0 && dma_deregistered==0);
+    dma_setup(3); assert(MtsProbe(NULL,&r)==3 && dma_log[0][0]==3 && dma_allocated==0 && dma_deregistered==1);
+    dma_setup(4); assert(MtsProbe(NULL,&r)==3 && dma_log[0][0]==4 && dma_allocated==2 && dma_freed==2 && dma_deregistered==1);
+    dma_setup(5); assert(MtsProbe(NULL,&r)==3 && dma_log[0][0]==5 && dma_allocated==1 && dma_freed==1 && dma_deregistered==1);
+    dma_setup(6); assert(MtsProbe(NULL,&r)==3 && dma_log[0][0]==7 && dma_allocated==2 && dma_freed==2 && dma_deregistered==1);
+    dma_setup(7); assert(MtsProbe(NULL,&r)==3 && dma_log[0][0]==8 && dma_allocated==1 && dma_freed==1 && dma_deregistered==1);
+    dma_setup(8); assert(MtsProbe(NULL,&r)==3 && dma_log[0][0]==5 && dma_freed==1);
+    dma_setup(9); assert(MtsProbe(NULL,&r)==3 && dma_log[0][0]==3 && dma_freed==1);
+    dma_setup(10); assert(MtsProbe(NULL,&r)==3 && dma_log[0][0]==3 && dma_freed==0 && dma_deregistered==1);
+    dma_setup(11); assert(MtsProbe(NULL,&r)==3 && dma_log[0][0]==9 && dma_freed==4 && dma_deregistered==1);
+    dma_setup(1); regs[0x44/4]=0; assert(MtsProbe(NULL,&r)==3 && dma_registered==0 && dma_log[0][0]==1);
+    dma_setup(1); phy_values[11]=0x10; assert(MtsProbe(NULL,&r)==3 && dma_registered==0 && stage_count[18]==0);
+    /* Pure layout, including 16 KiB alignment subrange and 32-bit edges. */
+    MTS_DMA_EXTENT e={.Cpu=dma_tokens[0], .Raw.QuadPart=0x20001000, .RawLength=0x8000, .UsableLength=0x4000, .Alignment=0x4000};
+    assert(MtsDmaPlan(&e,NULL,0,0x10000000,0x10004000,64)==0 && e.Logical==0x20004000);
+    e.RawLength=0x4000; assert(MtsDmaPlan(&e,NULL,0,0x10000000,0x10004000,64)==6 && e.Logical==0);
+    assert(MtsDmaRangeValid(0xffffc000ULL,0x4000) && !MtsDmaRangeValid(0xffffc000ULL,0x4001) && !MtsDmaRangeValid(0,1));
+    puts("MTS probe tests: 63 passed");
 }
 '''
 with tempfile.TemporaryDirectory(prefix="ps4-mts-probe-") as tmp:
