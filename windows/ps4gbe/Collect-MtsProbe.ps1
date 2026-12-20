@@ -28,6 +28,9 @@ $Fields = @{
     15 = @('Reason','Step','MMD30_0147','BMSRFirst','BMSRSecond','MAC04After','LastSMI')
     16 = @('Reason','Step','MmdBefore','MmdAfter','WriteAttempted','MAC04After','WaitCount')
     17 = @('Reason','BMSRFirst','BMSRSecond','LastSMI','TX34','RX38','MAC04After')
+    18 = @('Reason','RegisterStatus','SGListBytes','DmaAlignment','Allocated','Freed','RawTotalBytes')
+    19 = @('Extent','Reason','RawLow','RawHigh','RawLength','AlignedLow','UsableLength')
+    20 = @('Reason','TXBaseBefore','RXBaseBefore','TXBaseAfter','RXBaseAfter','TX34','RX38')
 }
 function Read-HexLE32([string]$Hex, [int]$At) {
     [Convert]::ToUInt32(($Hex.Substring($At+6,2) + $Hex.Substring($At+4,2) +
@@ -39,7 +42,7 @@ function Get-MtsRecord([string]$Hex) {
     for ($i=0; $i+16 -le $Hex.Length; $i+=2) {
         if ($Hex.Substring($i,8) -ine '3053544D') { continue }
         $stage = Read-HexLE32 $Hex ($i+8)
-        if ($stage -lt 1 -or $stage -gt 17) { continue }
+        if ($stage -lt 1 -or $stage -gt 20) { continue }
         $stage = [int]$stage
         $names = $Fields[$stage]
         if ($i+16+8*$names.Count -gt $Hex.Length) { continue }
@@ -100,6 +103,24 @@ function Format-MtsRecord($Record) {
             }
         }
     }
+    if ($Record.Stage -ge 18 -and $Record.Stage -le 20) {
+        $why = $Record.Values.Reason
+        $reasons = @('unpublished DMA qualification completed','hardware precondition rejected',
+                     'DMA registration failed','unsupported DMA/CPU alignment','common buffer allocation failed',
+                     'raw logical extent outside 32-bit address range','aligned subrange does not fit',
+                     'overlapping allocations','overlap with inherited ring','MAC engine or ring base changed')
+        if ($why -lt $reasons.Count) { '  DMA result: {0}' -f $reasons[$why] }
+        if ($Record.Stage -eq 18) {
+            '  All buffers freed={0}; no DMA addresses published.' -f ($Record.Values.Allocated -eq $Record.Values.Freed)
+        }
+        if ($Record.Stage -eq 19 -and $Record.Values.Extent -lt 4) {
+            $name = @('TX ring','RX ring','TX pool','RX pool')[$Record.Values.Extent]
+            '  Extent: {0} (NIC logical address, not host physical address)' -f $name
+        }
+        if ($Record.Stage -eq 20) {
+            '  Inherited ring bases unchanged={0}, controls idle={1}' -f (($Record.Values.TXBaseBefore -eq $Record.Values.TXBaseAfter) -and ($Record.Values.RXBaseBefore -eq $Record.Values.RXBaseAfter)),(($Record.Values.TX34 -eq 0) -and ($Record.Values.RX38 -eq 0))
+        }
+    }
     if ($Record.Stage -eq 8) {
         $issues = $Record.Values.BaselineIssues
         if ($issues -eq 0) { '  Matches the Linux MAC/ring-control comparison, NOT proof of safe DMA or glue ownership.' }
@@ -116,7 +137,7 @@ if ($SelfTest) {
     $r = @(Get-MtsRecord '3053544D08000000010200000504030210000000')
     if ($r.Count -ne 1 -or $r[0].Values.BaselineIssues -ne 16) { throw 'stage 8 decode failed' }
     if (@(Get-MtsRecord '3053544D03000000').Count -ne 0) { throw 'truncated record accepted' }
-    if (@(Get-MtsRecord '3053544D1200000000000000').Count -ne 0) { throw 'unknown stage accepted' }
+    if (@(Get-MtsRecord '3053544D1500000000000000').Count -ne 0) { throw 'unknown stage accepted' }
     $r = @(Get-MtsRecord '3053544D09000000040000C200000000000000C20000000001000000')
     if ($r.Count -ne 1 -or $r[0].Stage -ne 9 -or $r[0].Values.BAR0Low -ne 3254779908 -or $r[0].Values.DecodeValid -ne 1) { throw 'stage 9 decode failed' }
     $r = @(Get-MtsRecord '3053544D0B00000000000000000000000300000003000000500491C80000000000000000')
@@ -133,7 +154,14 @@ if ($SelfTest) {
     if (((Format-MtsRecord $r[0]) -join ' ') -notmatch 'MAC physical link=True') { throw 'stage 16 formatted link missing' }
     $r = @(Get-MtsRecord '3053544d1100000000000000697900006d79000000806d790000000000000000190b0000')
     if ($r.Count -ne 1 -or $r[0].Values.BMSRSecond -ne 0x796d -or $r[0].Values.RX38 -ne 0) { throw 'stage 17 status decode failed' }
-    'MTS collector decode tests: 11 passed'
+    $r = @(Get-MtsRecord '3053544d1200000000000000000000008000000040000000040000000400000000200d00')
+    if ($r.Count -ne 1 -or $r[0].Values.Allocated -ne 4 -or $r[0].Values.Freed -ne 4) { throw 'stage 18 DMA summary decode failed' }
+    $r = @(Get-MtsRecord '3053544d1300000000000000000000000010002000000000008000000040002000400000')
+    if ($r.Count -ne 1 -or $r[0].Values.AlignedLow -ne 0x20004000 -or $r[0].Values.UsableLength -ne 0x4000) { throw 'stage 19 extent decode failed' }
+    $r = @(Get-MtsRecord '3053544d1400000000000000000000100040001000000010004000100000000000000000')
+    if ($r.Count -ne 1 -or $r[0].Values.TXBaseAfter -ne 0x10000000 -or $r[0].Values.RX38 -ne 0) { throw 'stage 20 ring status decode failed' }
+    if (((Format-MtsRecord $r[0]) -join ' ') -notmatch 'Inherited ring bases unchanged=True') { throw 'stage 20 formatted state missing' }
+    'MTS collector decode tests: 14 passed'
     return
 }
 & {
