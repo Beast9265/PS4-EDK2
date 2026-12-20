@@ -1,7 +1,6 @@
-# Baikal MTS: observation build (Ethernet 1.0.0.5, glue 1.0.0.1, M1a PHY observation)
-These are still diagnostic probes, not a working network adapter. Ethernet
-1.0.0.5 performs fixed MDIO read transactions (SMI command writes, no PHY
-data writes); the glue driver remains read-only.
+# Baikal MTS: observation build (Ethernet 1.0.0.6, glue 1.0.0.1, M1b PHY restore)
+These are still diagnostic probes, not a working network adapter. Ethernet 1.0.0.6 reads the PHY and may issue one exact volatile MMD30:0147 zero write
+if the observed value is 0x0010 and all hardware checks pass. The glue remains read-only.
 **Code 10 is expected.** Use a dedicated test-mode Windows installation or
 the existing authorized CKS signing process; this branch does not change signing policy.
 
@@ -12,7 +11,7 @@ the existing authorized CKS signing process; this branch does not change signing
    Verify that the system stays responsive and read its PnP status before
    installing the Ethernet package via `ps4gbe/install.cmd`. (The glue is
    a newly implemented system function driver, so keep a recovery path.)
-   Confirm Ethernet DriverVer 1.0.0.5 and connect the cable.
+   Confirm Ethernet DriverVer 1.0.0.6 and connect the cable.
 3. Wait a few seconds, run PowerShell as administrator in the extracted
    artifact directory, and run:
    `powershell -NoProfile -ExecutionPolicy Bypass -File .\Collect-MtsProbe.ps1`
@@ -52,11 +51,17 @@ stages 1–4 retain their formats. 1.0.0.2 adds:
   further SMI commands. Only the exact hardware-backed idle baseline
   (BAR, PCI command/class, clock, MAC/filter/mask, TX/RX controls) allows
   the transaction sequence, with an additional IRQL and control check.
+- 16 (Ethernet 1.0.0.6): restore result, last attempted step, MMD before/after,
+  data-write attempted, MAC04 after, number of nominal 50 ms waits.
+  Step 1 address, 2 data write, 3 readback address, 4 readback data,
+  5 carrier wait (maximum twenty sleeps), 6/7 BMSR. Reason 12 unexpected
+  MMD value, 13 nonzero readback, 14 invalid BMSR. Restore only after
+  successful M1a with expected PHY ID/page/BMCR and idle controls; no retry.
+- 17: restore result, BMSR twice, last SMI, TX/RX controls, MAC04.
 Registers are sampled individually; this is not an atomic snapshot.
-No PHY configuration, MAC control, PCI or glue writes, DMA allocation,
-IRQ registration, hardcoded glue mapping or Sky2 reset from Baikal.
-Only W1C SMI completion and the fixed PHY0 read/address commands are issued.
-The PHY shutdown residue is never cleared in this build.
+The single qualified PHY restore is the only PHY-data modification.
+No MAC control, PCI or glue writes, DMA allocation, IRQ registration,
+hardcoded glue mapping or Sky2 reset from Baikal. Code 10 remains intentional.
 
 ## Hardware result: CUH-2002B, 2026-12-20
 Version 1.0.0.2 installed and returned Code 10. NDIS stages 7 and 1 showed
@@ -119,6 +124,20 @@ if expected (03a2:9441, page 0, BMCR 1040) read MMD30:0147 via native
 address/read phases then BMSR twice. No PHY setting writes, no data-plane
 publication. No glue reinstall required. Prefer cold boot/cable attached;
 if baseline rejected, collect the report rather than forcing writes.
+
+## Hardware result: Ethernet 1.0.0.5, M1a (CUH-2002B)
+Stages 14/15: reason 0, step 8; PHY ID 03a2:9441, page 0, BMCR 1040;
+MMD30:0147 = 0010; BMSR twice 7969 (autoneg complete, no link);
+MAC04 00000b18, SMI 79698100. This matches the tested Linux MTS2 inherited
+PHY state and shutdown residue. Version 1.0.0.6 qualifies the same readings
+on every start and performs only the Linux native address command
+01471e20 followed by the zero data-write command 00001e60 for value 0010;
+already zero skips the write, any other value refuses. Read back after
+re-addressing. Observe physical carrier for up to twenty nominal 50 ms
+sleeps; read BMSR twice again and confirm engine controls remain zero.
+Link state is not published to NDIS yet; no descriptors or ring addresses
+are changed. A zero readback may coincide with no link (e.g. disconnected
+cable); that is not a restore failure. Use a dedicated recoverable test OS.
 
 ## References and gates
 - https://github.com/meerzulee/linux-psx/blob/HEAD/docs/ETHERNET.md
