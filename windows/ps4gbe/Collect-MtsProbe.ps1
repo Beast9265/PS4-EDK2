@@ -1,4 +1,4 @@
-# Read-only Windows PnP/NDIS diagnostics for Baikal MTS M0-M6.
+# Read-only Windows PnP/NDIS diagnostics for Baikal MTS M0-M7.
 [CmdletBinding()]
 param(
     [ValidateRange(1,168)][int]$Hours = 24,
@@ -54,6 +54,11 @@ $Fields = @{
     41 = @('GuardStatus','Addresses','RingPadding','CPUOwned','RawGuard','MatchWord0','Retained')
     42 = @('ArmStatus','Armed','ReachedState','BarStatus','GateStatus','PCICommand','Link')
     43 = @('Reason','PHYID2','PHYID3','Page','BMCR','MmdBefore','MmdAfter')
+    44 = @('ReachedState','Published','TXRing','RXRing','Link','Status','GateStatus')
+    45 = @('Fault','Active','TXSubmitted','TXCompleted','RXGood','RXDropped','Link')
+    46 = @('Fault','Active','TXSubmitted','TXCompleted','RXGood','RXDropped','Link')
+    47 = @('InitializeStatus')
+    48 = @('State','TXControl','RXControl','TXCursor','RXCursor','Mask','Link')
 }
 function Read-HexLE32([string]$Hex, [int]$At) {
     [Convert]::ToUInt32(($Hex.Substring($At+6,2) + $Hex.Substring($At+4,2) +
@@ -65,7 +70,7 @@ function Get-MtsRecord([string]$Hex) {
     for ($i=0; $i+16 -le $Hex.Length; $i+=2) {
         if ($Hex.Substring($i,8) -ine '3053544D') { continue }
         $stage = Read-HexLE32 $Hex ($i+8)
-        if ($stage -lt 1 -or $stage -gt 43) { continue }
+        if ($stage -lt 1 -or $stage -gt 48) { continue }
         $stage = [int]$stage
         $names = $Fields[$stage]
         if ($i+16+8*$names.Count -gt $Hex.Length) { continue }
@@ -81,6 +86,12 @@ function Format-MtsRecord($Record) {
     'MTS stage {0}:' -f $Record.Stage
     foreach ($key in $Record.Values.Keys) {
         '  {0} = 0x{1:X8}' -f $key,$Record.Values[$key]
+    }
+    if ($Record.Stage -eq 44) {
+        '  M7 hardware owner: state={0}, published={1}, ready={2}' -f $Record.Values.ReachedState,$Record.Values.Published,($Record.Values.ReachedState -eq 9)
+    }
+    if ($Record.Stage -eq 45 -or $Record.Stage -eq 46) {
+        '  Native datapath: fault={0}, active={1}, submitted={2}, completed={3}, RX good={4}, dropped={5}' -f $Record.Values.Fault,$Record.Values.Active,$Record.Values.TXSubmitted,$Record.Values.TXCompleted,$Record.Values.RXGood,$Record.Values.RXDropped
     }
     if ($Record.Stage -eq 3) {
         $v = $Record.Values.MAC04
@@ -305,7 +316,11 @@ if ($SelfTest) {
     if ($r.Count -ne 1 -or $r[0].Values.ReachedState -ne 9) { throw 'RX arm decode failed' }
     $r = @(Get-MtsRecord '3053544d2b00000000000000a20300004194000000000000401000001000000000000000')
     if ($r.Count -ne 1 -or $r[0].Values.MmdAfter -ne 0 -or $r[0].Values.PHYID3 -ne 0x9441) { throw 'RX cold boot PHY decode failed' }
-    'MTS collector decode tests: 40 passed'
+    $r = @(Get-MtsRecord '3053544d2c00000009000000010000000040002000800020190b00000000000000000000')
+    if ($r.Count -ne 1 -or $r[0].Values.ReachedState -ne 9) { throw 'M7 owner decode failed' }
+    $r = @(Get-MtsRecord '3053544d2d000000000000000100000002000000020000003300000000000000190b0000')
+    if ($r.Count -ne 1 -or $r[0].Values.TXCompleted -ne 2 -or $r[0].Values.RXGood -ne 51) { throw 'M7 datapath decode failed' }
+    'MTS collector decode tests: 42 passed' 
     return
 }
 & {
@@ -334,7 +349,19 @@ if ($SelfTest) {
         }
     } catch { 'PnP query failed: ' + $_.Exception.Message }
     ''
-    '--- DMA containment inventory (read-only) ---'
+    '--- M7 NDIS frontend and network counters ---'
+    try {
+        Get-PnpDevice -PresentOnly | Where-Object FriendlyName -like '*PS4 Baikal MTS Ethernet*' |
+            Format-List Status,Class,FriendlyName,InstanceId,Problem | Out-String
+        $net = @(Get-NetAdapter -IncludeHidden | Where-Object InterfaceDescription -like '*PS4 Baikal MTS Ethernet*')
+        $net | Format-List Name,InterfaceDescription,Status,LinkSpeed,MacAddress,ifIndex | Out-String
+        foreach ($a in $net) {
+            Get-NetAdapterStatistics -Name $a.Name | Format-List | Out-String
+            Get-NetIPConfiguration -InterfaceIndex $a.ifIndex | Format-List | Out-String
+        }
+    } catch { 'NDIS frontend query failed: ' + $_.Exception.Message }
+    ''
+    '--- DMA containment inventory (read-only) ---' 
     try {
         Get-CimInstance -Namespace 'root\Microsoft\Windows\DeviceGuard' -ClassName Win32_DeviceGuard -ErrorAction Stop |
             Select-Object AvailableSecurityProperties,VirtualizationBasedSecurityStatus,SecurityServicesRunning |
@@ -393,3 +420,4 @@ public static class MtsFirmwareInventory {
     'Note: this collector itself only reads firmware table signatures, PnP, DeviceGuard and System event data. A separately installed glue diagnostic driver performs the bounded gate read during PnP start.'
 } | Out-String -Width 240 | Tee-Object -FilePath $OutFile
 "Saved $OutFile"
+
