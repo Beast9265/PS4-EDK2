@@ -47,8 +47,8 @@ typedef struct { ULONG Count; CM_PARTIAL_RESOURCE_DESCRIPTOR PartialDescriptors[
 #define NDIS_ERROR_CODE_RESOURCE_CONFLICT 10
 #define NDIS_ERROR_CODE_UNSUPPORTED_CONFIGURATION 11
 static ULONG regs[1024], pci[64];
-static unsigned reads, maps, unmaps, fail_off, map_mode, stage_count[31], lastissues, lastBarHigh, lastBarValid;
-static ULONG phy_log[4][7], dma_log[5][7], lifecycle_log[4][7], packet_log[7], stop_log[7];
+static unsigned reads, maps, unmaps, fail_off, map_mode, stage_count[33], lastissues, lastBarHigh, lastBarValid;
+static ULONG phy_log[4][7], dma_log[5][7], lifecycle_log[4][7], packet_log[7], stop_log[7], ring_log[7], quiet_log[7];
 static unsigned dma_mode, dma_registered, dma_deregistered, dma_alloc_calls, dma_allocated, dma_freed;
 static ULONG dma_corrupt_mode;
 static ULONG dma_lengths[4]; static ULONGLONG dma_raw[4];
@@ -64,6 +64,7 @@ static ULONG phy_values[14], smi_expected[]={0x4200,0x4300,0x5f00,0x4000,0x01471
 static unsigned smi_writes, smi_calls, smi_mode, smi_reads, sleeps, test_irql;
 static unsigned data_writes, link_waits, link_delay, post_index, fail_write;
 static unsigned stop_test, stop_writes, stop_failure;
+static unsigned ring_test, ring_writes, ring_failure, quiet_pending_after, quiet_reads;
 #define PASSIVE_LEVEL 0
 static unsigned KeGetCurrentIrql(void) { return test_irql; }
 static ULONGLONG expectedPa;
@@ -71,6 +72,7 @@ static ULONG NdisMGetBusData(NDIS_HANDLE h, unsigned space, unsigned off, void *
     (void)h; (void)space; assert(len==4);
     assert(off<=0xfc && !(off&3));
     if (off==fail_off) return 0;
+    if (off==0x88 && quiet_pending_after && ++quiet_reads >= quiet_pending_after) pci[off/4] |= 0x00200000U;
     memcpy(out,&pci[off/4],4); return 4;
 }
 static NDIS_STATUS NdisMMapIoSpace(PVOID *out, NDIS_HANDLE h, PHYSICAL_ADDRESS pa, ULONG len) {
@@ -91,6 +93,22 @@ static ULONG READ_REGISTER_ULONG(volatile ULONG *p) {
     return *p;
 }
 static void WRITE_REGISTER_ULONG(volatile ULONG *p, ULONG value) {
+    if (ring_test && (!stop_test || stop_writes>=4) && p != regs) {
+        ++ring_writes;
+        unsigned off=(unsigned)(p-regs)*4;
+        if(off==0x54) assert(value==0x007ffffaU || value==0x1018U);
+        else if(off==0x44) assert(value==0x10000000U);
+        else if(off==0x48) assert(value==0x10004000U);
+        else if(off==0x3c) assert(value==0x10000000U || value==0x10000fa0U);
+        else if(off==0x40) assert(value==0x10004000U || value==0x10004150U);
+        else assert(0 && "unexpected hardware write");
+        if (ring_failure==1 && off==0x3c && value==0x10000000U) return;
+        if (ring_failure==2 && off==0x40 && value==0x10004000U) return;
+        if (ring_failure==4 && off==0x3c && value==0x10000fa0U) return;
+        *p=value;
+        if (ring_failure==5 && off==0x44) regs[0x34/4]=1;
+        return;
+    }
     if (stop_test && p != regs) {
         ++stop_writes;
         if (p==regs+0x54/4) {
@@ -132,6 +150,7 @@ static void NdisMSleep(ULONG us) {
         return;
     }
     assert(us==1000); ++sleeps;
+    if(ring_test && ring_failure==3) regs[0x40/4]+=16;
     if(smi_mode==5) regs[0]=(phy_values[post_index]<<16)|0x8000;
 }
 /* Mock backed common buffers; no device sees these addresses. */
@@ -172,8 +191,8 @@ static void NdisWriteErrorLogEntry(NDIS_HANDLE h, int err, ULONG n, ...) {
     (void)h; (void)err; va_list v; va_start(v,n);
     /* Marker has type unsigned long in the host test, Windows ULONG on target. */
     assert(va_arg(v,unsigned long)==0x4d545330UL); ULONG stage=va_arg(v,ULONG);
-    assert(stage>=1 && stage<=30); ++stage_count[stage];
-    const unsigned expected[]={0,3,3,8,4,7,8,7,5,7,0,0,0,9,9,9,9,9,9,9,9,9,9,9,9,9,9,0,9,9,9}; assert(n==expected[stage]);
+    assert(stage>=1 && stage<=32); ++stage_count[stage];
+    const unsigned expected[]={0,3,3,8,4,7,8,7,5,7,0,0,0,9,9,9,9,9,9,9,9,9,9,9,9,9,9,0,9,9,9,9,9}; assert(n==expected[stage]);
     for (ULONG i=2;i<n;i++) {
         ULONG x=va_arg(v,ULONG);
         if(stage==8 && i==4) lastissues=x;
@@ -184,6 +203,8 @@ static void NdisWriteErrorLogEntry(NDIS_HANDLE h, int err, ULONG n, ...) {
         if(stage>=23 && stage<=26) lifecycle_log[stage-23][i-2]=x;
         if(stage==29) packet_log[i-2]=x;
         if(stage==30) stop_log[i-2]=x;
+        if(stage==31) ring_log[i-2]=x;
+        if(stage==32) quiet_log[i-2]=x;
     }
     va_end(v);
 }
@@ -307,6 +328,7 @@ static void setup(void) {
     maps=unmaps=reads=map_mode=lastissues=lastBarHigh=lastBarValid=0; fail_off=~0U;
     smi_writes=smi_calls=smi_mode=smi_reads=sleeps=test_irql=0;
     stop_test=stop_writes=stop_failure=0;
+    ring_test=ring_writes=ring_failure=quiet_pending_after=quiet_reads=0;
     data_writes=link_waits=post_index=fail_write=0; link_delay=1;
     memset(phy_log,0,sizeof phy_log); memset(dma_log,0,sizeof dma_log);
     dma_mode=dma_registered=dma_deregistered=dma_alloc_calls=dma_allocated=dma_freed=dma_corrupt_mode=0;
@@ -500,6 +522,47 @@ int main(void) {
     assert(MtsIdleStopProbe(NULL,(PUCHAR)regs,0x10000000,0x10004000)==5 && stop_writes==3);
     dma_setup(1); stop_test=1;
     assert(MtsIdleStopProbe(NULL,(PUCHAR)regs,0x10000000,0x10004000)==1 && !stop_writes);
+    /* M4a: exercise actual inherited register sequence and restoration.
+     * Refuse non-idle, out-of-active-ring pointers, readback failure,
+     * autonomous progress and restore failure. No engine enable or address
+     * from the driver's allocation is ever written. */
+    for (unsigned mode=0;mode<6;mode++) {
+        dma_setup(1); ring_test=1; ring_failure=mode;
+        regs[0x3c/4]=0x10000fa0; regs[0x40/4]=0x10004150;
+        ULONG answer=MtsIdleRingProbe(NULL,(PUCHAR)regs);
+        assert(stage_count[31]==1);
+        if(mode==0) assert(!answer && ring_writes==8 && sleeps==7 &&
+            ring_log[3]==0x10000000 && ring_log[4]==0x10004000 &&
+            ring_log[5]==1 && ring_log[6]==1 && regs[0x54/4]==0x1018);
+        if(mode==1) assert(answer==3 && regs[0x3c/4]==0x10000fa0 && regs[0x54/4]==0x1018);
+        if(mode==2) assert(answer==4 && regs[0x40/4]==0x10004150 && regs[0x54/4]==0x1018);
+        if(mode==3) assert(answer==5 && ring_log[5] && ring_log[6]);
+        if(mode==4) assert(answer==6 && !ring_log[5] && regs[0x54/4]==0x007ffffa);
+        if(mode==5) assert(answer==3 && ring_writes==2 && regs[0x34/4]==1);
+    }
+    dma_setup(1); ring_test=1; regs[0x3c/4]=0x10001000; regs[0x40/4]=0x10004150;
+    assert(MtsIdleRingProbe(NULL,(PUCHAR)regs)==1 && ring_writes==0);
+    dma_setup(1); ring_test=1; regs[0x34/4]=1;
+    assert(MtsIdleRingProbe(NULL,(PUCHAR)regs)==1 && ring_writes==0);
+    dma_setup(1); pci[0x80/4]=0x0002e010; pci[0x88/4]=0x000b0910;
+    assert(MtsPcieQuietProbe(NULL,0x80,1)==0 && quiet_log[0]==1 && quiet_log[3]==8 &&
+        quiet_log[4]==0 && quiet_log[5]==0x000b0910 && sleeps==7);
+    quiet_pending_after=3; quiet_reads=0;
+    assert(MtsPcieQuietProbe(NULL,0x80,2)==3 && quiet_log[4]==6 &&
+        quiet_log[6]==0x002b0910);
+    fail_off=0x88;
+    assert(MtsPcieQuietProbe(NULL,0x80,2)==2 && quiet_log[3]==0);
+    assert(MtsPcieQuietProbe(NULL,0,1)==1 && quiet_log[3]==0);
+    /* Integration: actual probe performs stop, pre/post quiet samples and
+     * ring rebase only after a qualified glue snapshot and DMA allocation. */
+    held=(MTS_DMA_STATE){0}; dma_setup(12);
+    stop_test=ring_test=1; regs[0x3c/4]=0x10000fa0; regs[0x40/4]=0x10004150;
+    pci[0x34/4]=0x80; pci[0x80/4]=0x00020010;
+    pci[0x84/4]=0x8560; pci[0x88/4]=0x000b0910;
+    assert(MtsProbeEx(NULL,&r,&held,mac,1)==0 && stage_count[30]==1 &&
+        stage_count[31]==1 && stage_count[32]==2 && stop_writes==4 &&
+        ring_writes==8 && !dma_freed && held.Dma);
+    MtsFreeUnpublishedDma(NULL,held.Extent,held.Dma);
     /* Faults cannot access an RX DMA address chosen by descriptor contents. */
     held=(MTS_DMA_STATE){0}; dma_setup(12);
     assert(MtsProbeEx(NULL,&r,&held,mac,0)==0);
@@ -508,7 +571,7 @@ int main(void) {
     rdesc->Word[0]=0xb000003c; rdesc->Word[1]=0xdeadcafe;
     assert(MtsRxTake(held.Extent,&tail,copy,sizeof(copy),&len)==-1 && tail==0 && len==0);
     MtsFreeUnpublishedDma(NULL,held.Extent,held.Dma);
-    puts("MTS probe tests: M0-M3b passed");
+    puts("MTS probe tests: M0-M4a passed");
 }
 '''
 with tempfile.TemporaryDirectory(prefix="ps4-mts-probe-") as tmp:
