@@ -117,11 +117,11 @@ jobs:
           out = Path("G1")
           inf = (root / "ps4gpu.inf").read_text()
           old = "12/19/2026,1.0.2.0"
-          assert inf.count(old) == 1 and inf.count("@STATE_DEFAULTS@") == 1
+          assert inf.count(old) == 1 and inf.count("\n@STATE_DEFAULTS@\n") == 1
           import os
           defaults = (Path(os.environ["RUNNER_TEMP"]) / "amdgpu-wddm/driver/state/defaults.generated.inf").read_text()
           assert "[AmdgpuStateDefaults]" in defaults
-          inf = inf.replace(old, "12/21/2026,1.0.2.1").replace("@STATE_DEFAULTS@", defaults.rstrip("\n"))
+          inf = inf.replace(old, "12/21/2026,1.0.2.1").replace("\n@STATE_DEFAULTS@\n", "\n" + defaults.rstrip("\n") + "\n")
           (out / "ps4gpu.inf").write_bytes(inf.replace("\n", "\r\n").encode("utf-8"))
           PY
           printf 'PS4-EDK2 %s\namdgpu-wddm %s\nBaikal G1: restore CDD shadow aperture policy.\nDiagnostic only. Existing CPU blit has no system-memory source path.\nUse original 1.0.2.0 UMD files; sign a NEW copy of that package locally.\nNo firmware, Ethernet, CKS or UMD changes.\n' "$PS4_BASE" "$AMD_BASE" > G1/BUILD.txt
