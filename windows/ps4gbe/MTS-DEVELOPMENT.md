@@ -1,4 +1,4 @@
-# Baikal MTS: observation build (Ethernet 1.0.0.4, glue 1.0.0.0, M1 preparation)
+# Baikal MTS: observation build (Ethernet 1.0.0.4, glue 1.0.0.1, M1 preparation)
 These are still read-only hardware probes, not a working network adapter.
 **Code 10 is expected.** Use a dedicated test-mode Windows installation or
 the existing authorized CKS signing process; this branch does not change signing policy.
@@ -75,6 +75,22 @@ Before M1 completion, qualify this start on the actual PS4 and design an
 explicit kernel interface for live glue ownership; an event snapshot is
 not proof of safe DMA. Do not map an unassigned glue BAR or emulate Linux's
 module pinning.
+
+## Glue 1.0.0.0 crash / loader recovery (CUH-2002B)
+The first glue installation bugchecked 0x1A, parameter 1 = 0x101B.
+The hardware triage dump's loaded image timestamp, entry RVA 0x6030
+and image size 0x9000 match Actions run 50586073770. Parameter 2 was
+the driver's base + 0x7000, which matches its malformed `memset_` PE
+section with characteristics 0. Raw stack words include the image base,
+PE section limits and kernel addresses; without kernel symbols the
+exact loader routine is not confirmed. The existing miniport CRT source
+documents the same LLVM/MSVC function-override metadata problem.
+Glue 1.0.0.1 reuses that local CRT, removes libcntpr from its link, retains
+/GS and GsDriverEntry, and validates both final native PE images in CI.
+The original hardware probe code is unchanged; the gate has not been
+measured yet. On the PS4, disable/remove the old glue package before
+testing the replacement and keep a recovery path. Do not reinstall the
+1.0.0.0 image. No change to the firmware, GPU or production signing.
 
 ## References and gates
 - https://github.com/meerzulee/linux-psx/blob/HEAD/docs/ETHERNET.md
