@@ -1,5 +1,5 @@
-# Baikal MTS: observation build (Ethernet 1.0.0.6, glue 1.0.0.1, M1b PHY restore)
-These are still diagnostic probes, not a working network adapter. Ethernet 1.0.0.6 reads the PHY and may issue one exact volatile MMD30:0147 zero write
+# Baikal MTS: observation build (Ethernet 1.0.0.7, glue 1.0.0.1, M2a DMA qualification)
+These are still diagnostic probes, not a working network adapter. Ethernet 1.0.0.7 reads the PHY and may issue one exact volatile MMD30:0147 zero write
 if the observed value is 0x0010 and all hardware checks pass. The glue remains read-only.
 **Code 10 is expected.** Use a dedicated test-mode Windows installation or
 the existing authorized CKS signing process; this branch does not change signing policy.
@@ -11,7 +11,7 @@ the existing authorized CKS signing process; this branch does not change signing
    Verify that the system stays responsive and read its PnP status before
    installing the Ethernet package via `ps4gbe/install.cmd`. (The glue is
    a newly implemented system function driver, so keep a recovery path.)
-   Confirm Ethernet DriverVer 1.0.0.6 and connect the cable.
+   Confirm Ethernet DriverVer 1.0.0.7 and connect the cable.
 3. Wait a few seconds, run PowerShell as administrator in the extracted
    artifact directory, and run:
    `powershell -NoProfile -ExecutionPolicy Bypass -File .\Collect-MtsProbe.ps1`
@@ -58,9 +58,20 @@ stages 1–4 retain their formats. 1.0.0.2 adds:
   MMD value, 13 nonzero readback, 14 invalid BMSR. Restore only after
   successful M1a with expected PHY ID/page/BMCR and idle controls; no retry.
 - 17: restore result, BMSR twice, last SMI, TX/RX controls, MAC04.
+- 18 (Ethernet 1.0.0.7): unpublished DMA qualification result,
+  NDIS registration status, SG-list bytes, system DMA alignment,
+  number of allocations/frees and total original allocation bytes.
+- 19: each requested TX ring/RX ring/TX pool/RX pool (index 0..3),
+  result, original NIC logical address low/high and allocation length,
+  32-bit aligned subrange address and usable length.
+- 20: result, TX/RX ring base before and after, TX/RX controls afterward.
+  DMA reasons: 1 precondition, 2 registration, 3 alignment, 4 allocation,
+  5 invalid 32-bit range, 6 aligned range does not fit, 7 overlap,
+  8 inherited ring overlap, 9 hardware state changed. All allocations
+  are released even on refusal, using the original NDIS parameters.
 Registers are sampled individually; this is not an atomic snapshot.
 The single qualified PHY restore is the only PHY-data modification.
-No MAC control, PCI or glue writes, DMA allocation, IRQ registration,
+No MAC control, PCI or glue writes, DMA publication, IRQ registration,
 hardcoded glue mapping or Sky2 reset from Baikal. Code 10 remains intentional.
 
 ## Hardware result: CUH-2002B, 2026-12-20
@@ -138,6 +149,30 @@ sleeps; read BMSR twice again and confirm engine controls remain zero.
 Link state is not published to NDIS yet; no descriptors or ring addresses
 are changed. A zero readback may coincide with no link (e.g. disconnected
 cable); that is not a restore failure. Use a dedicated recoverable test OS.
+
+## Hardware result: Ethernet 1.0.0.6, M1b (CUH-2002B)
+Stages 16/17 reason 0; MMD before 0010, after 0000, one write attempted;
+MAC04 00000b19, BMSR twice 796d, physical 1000 Mbps full-duplex carrier and
+autoneg complete. Both TX/RX controls remain zero. This closes the
+physical PHY link milestone, not NDIS media indication or traffic.
+
+## M2a: unpublished NDIS common-buffer qualification
+After successful PHY qualification and exact inherited idle ring bases
+10000000/10004000, register NDIS bus-master scatter/gather DMA without
+64-bit address flag (registration attributes already established).
+Query NdisMGetDmaAlignment; require a power of two dividing 0x600.
+Allocate four NDIS shared-memory extents (two 0x8000 allocations with
+0x4000-aligned 0x4000 usable rings; two 0x61000 allocations with
+0x1000-aligned 0x60000 usable pools, 256 x 0x600 byte slots each).
+Each entire allocation and the aligned subrange must lie in the 32-bit
+NIC logical address range. Validate CPU/cache alignment and disjoint
+extents, including inherited ring regions. No CPU initialization, SG-list
+requests, MMIO pointer publication or engine activity. Free all original
+NDIS allocations in reverse order and deregister DMA before returning
+the intentional start failure. Capture ring/control recheck. Allocation
+alone does not prove DMA translation on actual silicon or safe teardown.
+The next prerequisite for actual DMA is a live glue-owner contract,
+descriptor initialization/model tests, and a Windows-safe drain strategy.
 
 ## References and gates
 - https://github.com/meerzulee/linux-psx/blob/HEAD/docs/ETHERNET.md
