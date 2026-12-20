@@ -85,3 +85,76 @@ with tempfile.TemporaryDirectory(prefix='mts-glue-test-') as d:
     subprocess.run([os.environ.get('CC','gcc'),'-std=c11','-Wall','-Wextra','-Werror',
                     '-fsanitize=undefined','-fno-sanitize-recover=all',str(p),'-o',str(exe)],check=True)
     subprocess.run([str(exe)],check=True)
+
+# Compile the real gate snapshot and revocation routines with a lock/MMIO mock.
+revoke = source[source.index('static void GlueRevokeGate'):source.index('static void GlueDisableInterface')]
+snapshot = source[source.index('static NTSTATUS GlueLiveSnapshot'):source.index('static NTSTATUS GlueComplete')]
+header = (Path(__file__).resolve().parents[1] / 'mts_glue_interface.h').read_text()
+snapshot_type = header[header.index('typedef struct _MTS_GLUE_SNAPSHOT'):header.index('#endif')]
+gate_prefix = r'''#include <stdint.h>
+#include <string.h>
+#include <assert.h>
+#include <stdio.h>
+typedef uint32_t ULONG;
+typedef int NTSTATUS;
+typedef int BOOLEAN;
+typedef int KIRQL;
+typedef void *PVOID;
+#define TRUE 1
+#define FALSE 0
+#define STATUS_SUCCESS 0
+#define STATUS_DEVICE_NOT_READY 1
+#define STATUS_DEVICE_DATA_ERROR 2
+#define GLUE_ID 0x90db104dUL
+#define MTS_GLUE_SNAPSHOT_VERSION 1U
+#define RtlZeroMemory(p,n) memset(p,0,n)
+typedef struct {
+    int GateLock;
+    volatile ULONG *Gate;
+    ULONG Generation;
+    BOOLEAN GateAvailable;
+} GLUE_EXTENSION;
+static int locked, reads, unmaps;
+static void KeAcquireSpinLock(int *l, KIRQL *irql) {
+    assert(!locked && !*l); locked=1; *l=1; *irql=0;
+}
+static void KeReleaseSpinLock(int *l, KIRQL irql) {
+    assert(locked && *l && !irql); locked=0; *l=0;
+}
+static ULONG READ_REGISTER_ULONG(volatile ULONG *gate) {
+    assert(locked); ++reads; return *gate;
+}
+static void MmUnmapIoSpace(PVOID gate, size_t size) {
+    assert(!locked && gate && size==sizeof(ULONG)); ++unmaps;
+}
+'''
+gate_cases = r'''int main(void) {
+    ULONG gate = 0;
+    GLUE_EXTENSION e = {0};
+    MTS_GLUE_SNAPSHOT s;
+    memset(&s,255,sizeof s);
+    assert(GlueLiveSnapshot(&e,&s)==STATUS_DEVICE_NOT_READY && !s.Flags && !reads);
+    e.Gate=&gate; e.GateAvailable=TRUE; e.Generation=3;
+    assert(GlueLiveSnapshot(&e,&s)==STATUS_SUCCESS && s.GateValue==0 &&
+        s.VendorDevice==GLUE_ID && s.Generation==3 && s.Version==1 && s.Flags==1 && reads==1);
+    gate=7;
+    assert(GlueLiveSnapshot(&e,&s)==STATUS_SUCCESS && s.GateValue==7 && reads==2);
+    gate=0xffffffffU;
+    assert(GlueLiveSnapshot(&e,&s)==STATUS_DEVICE_DATA_ERROR && !s.Flags && reads==3);
+    GlueRevokeGate(&e,FALSE);
+    assert(!e.GateAvailable && e.Gate && !unmaps);
+    assert(GlueLiveSnapshot(&e,&s)==STATUS_DEVICE_NOT_READY && reads==3);
+    GlueRevokeGate(&e,TRUE);
+    assert(!e.Gate && unmaps==1);
+    GlueRevokeGate(&e,TRUE);
+    assert(unmaps==1 && GlueLiveSnapshot(&e,&s)==STATUS_DEVICE_NOT_READY && reads==3);
+    puts("MTS glue live snapshot/revocation tests passed");
+}
+'''
+with tempfile.TemporaryDirectory(prefix='mts-glue-gate-test-') as d:
+    p = Path(d) / 'test.c'
+    exe = Path(d) / 'test'
+    p.write_text(gate_prefix + snapshot_type + revoke + snapshot + gate_cases)
+    subprocess.run([os.environ.get('CC','gcc'),'-std=c11','-Wall','-Wextra','-Werror',
+                    '-fsanitize=undefined','-fno-sanitize-recover=all',str(p),'-o',str(exe)],check=True)
+    subprocess.run([str(exe)],check=True)
