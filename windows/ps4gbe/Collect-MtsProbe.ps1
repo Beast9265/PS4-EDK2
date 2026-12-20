@@ -1,4 +1,4 @@
-# Read-only Windows PnP/NDIS diagnostics for Baikal MTS M0-M7.
+# Read-only Windows PnP/NDIS diagnostics for Baikal MTS M0-M8.
 [CmdletBinding()]
 param(
     [ValidateRange(1,168)][int]$Hours = 24,
@@ -59,6 +59,7 @@ $Fields = @{
     46 = @('Fault','Active','TXSubmitted','TXCompleted','RXGood','RXDropped','Link')
     47 = @('InitializeStatus')
     48 = @('State','TXControl','RXControl','TXCursor','RXCursor','Mask','Link')
+    49 = @('Exchanges','TXBatches','RXBatches','TXHighWater','RXHighWater','RXBudgetHits','EmptyPolls')
 }
 function Read-HexLE32([string]$Hex, [int]$At) {
     [Convert]::ToUInt32(($Hex.Substring($At+6,2) + $Hex.Substring($At+4,2) +
@@ -70,7 +71,7 @@ function Get-MtsRecord([string]$Hex) {
     for ($i=0; $i+16 -le $Hex.Length; $i+=2) {
         if ($Hex.Substring($i,8) -ine '3053544D') { continue }
         $stage = Read-HexLE32 $Hex ($i+8)
-        if ($stage -lt 1 -or $stage -gt 48) { continue }
+        if ($stage -lt 1 -or $stage -gt 49) { continue }
         $stage = [int]$stage
         $names = $Fields[$stage]
         if ($i+16+8*$names.Count -gt $Hex.Length) { continue }
@@ -88,10 +89,13 @@ function Format-MtsRecord($Record) {
         '  {0} = 0x{1:X8}' -f $key,$Record.Values[$key]
     }
     if ($Record.Stage -eq 44) {
-        '  M7 hardware owner: state={0}, published={1}, ready={2}' -f $Record.Values.ReachedState,$Record.Values.Published,($Record.Values.ReachedState -eq 9)
+        '  M7/M8 hardware owner: state={0}, published={1}, ready={2}' -f $Record.Values.ReachedState,$Record.Values.Published,($Record.Values.ReachedState -eq 9)
     }
     if ($Record.Stage -eq 45 -or $Record.Stage -eq 46) {
         '  Native datapath: fault={0}, active={1}, submitted={2}, completed={3}, RX good={4}, dropped={5}' -f $Record.Values.Fault,$Record.Values.Active,$Record.Values.TXSubmitted,$Record.Values.TXCompleted,$Record.Values.RXGood,$Record.Values.RXDropped
+    }
+    if ($Record.Stage -eq 49) {
+        '  M8 batching: exchanges={0}, TX batches={1}, RX batches={2}, TX high water={3}, RX max batch={4}, RX full-budget={5}, empty={6}' -f $Record.Values.Exchanges,$Record.Values.TXBatches,$Record.Values.RXBatches,$Record.Values.TXHighWater,$Record.Values.RXHighWater,$Record.Values.RXBudgetHits,$Record.Values.EmptyPolls
     }
     if ($Record.Stage -eq 3) {
         $v = $Record.Values.MAC04
@@ -320,7 +324,9 @@ if ($SelfTest) {
     if ($r.Count -ne 1 -or $r[0].Values.ReachedState -ne 9) { throw 'M7 owner decode failed' }
     $r = @(Get-MtsRecord '3053544d2d000000000000000100000002000000020000003300000000000000190b0000')
     if ($r.Count -ne 1 -or $r[0].Values.TXCompleted -ne 2 -or $r[0].Values.RXGood -ne 51) { throw 'M7 datapath decode failed' }
-    'MTS collector decode tests: 42 passed' 
+    $r = @(Get-MtsRecord '3053544d310000000004000064000000c800000080000000200000000a0000002c010000')
+    if ($r.Count -ne 1 -or $r[0].Values.TXHighWater -ne 128 -or $r[0].Values.RXHighWater -ne 32) { throw 'M8 batching decode failed' }
+    'MTS collector decode tests: 43 passed' 
     return
 }
 & {
@@ -420,4 +426,5 @@ public static class MtsFirmwareInventory {
     'Note: this collector itself only reads firmware table signatures, PnP, DeviceGuard and System event data. A separately installed glue diagnostic driver performs the bounded gate read during PnP start.'
 } | Out-String -Width 240 | Tee-Object -FilePath $OutFile
 "Saved $OutFile"
+
 
