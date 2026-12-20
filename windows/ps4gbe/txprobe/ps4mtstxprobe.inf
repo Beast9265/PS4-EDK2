@@ -5,7 +5,7 @@ Class=System
 ClassGuid={4d36e97d-e325-11ce-bfc1-08002be10318}
 Provider=%Mfg%
 CatalogFile=ps4mtstxprobe.cat
-DriverVer=12/21/2026,1.0.0.15
+DriverVer=12/21/2026,1.0.0.16
 PnpLockdown=1
 
 [DestinationDirs]
@@ -55,4 +55,5 @@ HKR,,TypesSupported,0x00010001,7
 Mfg="PS4 UEFI"
 DiskName="PS4 Baikal MTS hardware owner"
 Description="PS4 Baikal MTS hardware owner (System device)"
+
 
