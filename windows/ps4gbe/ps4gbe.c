@@ -2539,6 +2539,158 @@ static NDIS_STATUS SetOffload(PADAPTER A, const NDIS_OFFLOAD_PARAMETERS *P, ULON
     return NDIS_STATUS_SUCCESS;
 }
 
+/* Baikal MTS backend, M1 observation only. Hardware facts from the
+ * Linux MTS2 baseline (meerzulee/linux-psx, 6.18-baikal-mts2) and
+ * Gcsman110/ps4-mts-linux-driver's baikal-gbe-register-map.md.
+ * No MAC/PHY/glue writes or DMA publication are permitted here. */
+#define MTS_DIAG_MARKER 0x4D545330UL
+#define MTS_BAR_BYTES 0x1000U
+
+enum mts_register {
+    MtsMacStatus = 0x04, MtsMacConfig = 0x08, MtsFilter = 0x10,
+    MtsMacHigh = 0x14, MtsMacLow = 0x18,
+    MtsTxControl = 0x34, MtsRxControl = 0x38,
+    MtsTxCurrent = 0x3c, MtsRxCurrent = 0x40,
+    MtsTxBase = 0x44, MtsRxBase = 0x48,
+    MtsIrqStatus = 0x50, MtsIrqMask = 0x54, MtsClock = 0x7c
+};
+
+typedef struct _MTS_BASELINE {
+    ULONG MacStatus, MacConfig, Filter, TxControl, RxControl, IrqMask;
+    ULONG MacHigh, MacLow;
+} MTS_BASELINE;
+
+/* These are comparison flags, not approval to start hardware.
+ * In particular a zero result does NOT establish DMA or glue ownership. */
+static ULONG MtsBaselineIssues(const MTS_BASELINE *s)
+{
+    ULONG issues = 0;
+    if (s->MacStatus == 0xffffffffUL || s->MacConfig == 0xffffffffUL ||
+        s->Filter == 0xffffffffUL || s->TxControl == 0xffffffffUL ||
+        s->RxControl == 0xffffffffUL || s->IrqMask == 0xffffffffUL ||
+        s->MacHigh == 0xffffffffUL || s->MacLow == 0xffffffffUL)
+        issues |= 0x01U;
+    if (s->TxControl || s->RxControl)
+        issues |= 0x02U;
+    if ((s->MacStatus & ~0x1dUL) != 0xb00UL ||
+        s->MacConfig != 0x0f597c00UL || s->Filter != 0x85UL)
+        issues |= 0x04U;
+    if (s->IrqMask != 0x1018UL && s->IrqMask != 0x007ffffaUL)
+        issues |= 0x08U;
+    /* Byte 0 occupies bits 15:8 in the inherited high MAC word. */
+    if (((s->MacHigh & 0xffffUL) == 0 && s->MacLow == 0) ||
+        (s->MacHigh & 0x0100UL))
+        issues |= 0x10U;
+    return issues;
+}
+
+static ULONG MtsRead32(PUCHAR mapped, enum mts_register reg)
+{
+    return READ_REGISTER_ULONG((volatile ULONG *)(mapped + reg));
+}
+
+/* Baikal owns a 4 KiB resource, not the Sky2 register aperture.
+ * The mapping never reaches ADAPTER.Regs or any legacy reset/cleanup path. */
+static NDIS_STATUS MtsProbe(NDIS_HANDLE h, PNDIS_RESOURCE_LIST res)
+{
+    ULONG bar0 = 0, pciCommand = 0, pciClass = 0;
+    ULONG count = res ? res->Count : 0;
+    ULONG valid = 0;
+    PVOID mapped = NULL;
+    PCM_PARTIAL_RESOURCE_DESCRIPTOR match = NULL;
+    NDIS_STATUS st;
+    MTS_BASELINE s;
+    ULONG txCurrent, rxCurrent, txBase, rxBase, irqStatus, clock;
+
+    if (NdisMGetBusData(h, PCI_WHICHSPACE_CONFIG, 0x10, &bar0,
+                        sizeof(bar0)) == sizeof(bar0))
+        valid |= 1;
+    if (NdisMGetBusData(h, PCI_WHICHSPACE_CONFIG, 0x04, &pciCommand,
+                        sizeof(pciCommand)) == sizeof(pciCommand))
+        valid |= 2;
+    if (NdisMGetBusData(h, PCI_WHICHSPACE_CONFIG, 0x08, &pciClass,
+                        sizeof(pciClass)) == sizeof(pciClass))
+        valid |= 4;
+    /* Stage 7: validity mask, BAR0, PCI command/status, class/revision,
+     * number of allocated resources. No config-space writes. */
+    NdisWriteErrorLogEntry(h, NDIS_ERROR_CODE_UNSUPPORTED_CONFIGURATION, 7,
+        MTS_DIAG_MARKER, (ULONG)7, valid, bar0, pciCommand, pciClass, count);
+
+    if ((valid & 3U) != 3U || !(pciCommand & 2U) ||
+        (bar0 & 7U) != 0 || !(bar0 & ~0xfU) || !res) {
+        NdisWriteErrorLogEntry(h, NDIS_ERROR_CODE_UNSUPPORTED_CONFIGURATION, 3,
+            MTS_DIAG_MARKER, (ULONG)1, bar0);
+        return NDIS_STATUS_RESOURCE_CONFLICT;
+    }
+    for (ULONG n = 0; n < count; ++n) {
+        PCM_PARTIAL_RESOURCE_DESCRIPTOR d = &res->PartialDescriptors[n];
+        if (d->Type != CmResourceTypeMemory ||
+            d->u.Memory.Start.QuadPart != (LONGLONG)(bar0 & ~0xfU) ||
+            d->u.Memory.Length != MTS_BAR_BYTES)
+            continue;
+        /* Ambiguous resource ownership is a hard refusal. */
+        if (match) {
+            match = NULL;
+            break;
+        }
+        match = d;
+    }
+    if (!match) {
+        NdisWriteErrorLogEntry(h, NDIS_ERROR_CODE_RESOURCE_CONFLICT, 4,
+            MTS_DIAG_MARKER, (ULONG)4, bar0, count);
+        /* Stage 5: bounded inventory of assigned memory resources.
+         * It is diagnostic only; never guess a replacement BAR. */
+        for (ULONG n = 0; n < count && n < 16; ++n) {
+            PCM_PARTIAL_RESOURCE_DESCRIPTOR d = &res->PartialDescriptors[n];
+            if (d->Type == CmResourceTypeMemory)
+                NdisWriteErrorLogEntry(h, NDIS_ERROR_CODE_RESOURCE_CONFLICT, 7,
+                    MTS_DIAG_MARKER, (ULONG)5, n, d->u.Memory.Start.LowPart,
+                    (ULONG)d->u.Memory.Start.HighPart, d->u.Memory.Length, (ULONG)d->Flags);
+        }
+        return NDIS_STATUS_RESOURCE_CONFLICT;
+    }
+    st = NdisMMapIoSpace(&mapped, h, match->u.Memory.Start, match->u.Memory.Length);
+    if (st != NDIS_STATUS_SUCCESS || !mapped) {
+        if (st == NDIS_STATUS_SUCCESS)
+            st = NDIS_STATUS_RESOURCES;
+        NdisWriteErrorLogEntry(h, NDIS_ERROR_CODE_RESOURCE_CONFLICT, 3,
+            MTS_DIAG_MARKER, (ULONG)2, (ULONG)st);
+        return st;
+    }
+
+    s.MacStatus = MtsRead32(mapped, MtsMacStatus);
+    s.MacConfig = MtsRead32(mapped, MtsMacConfig);
+    s.Filter = MtsRead32(mapped, MtsFilter);
+    s.TxControl = MtsRead32(mapped, MtsTxControl);
+    s.RxControl = MtsRead32(mapped, MtsRxControl);
+    s.IrqMask = MtsRead32(mapped, MtsIrqMask);
+    s.MacHigh = MtsRead32(mapped, MtsMacHigh);
+    s.MacLow = MtsRead32(mapped, MtsMacLow);
+    txCurrent = MtsRead32(mapped, MtsTxCurrent);
+    rxCurrent = MtsRead32(mapped, MtsRxCurrent);
+    txBase = MtsRead32(mapped, MtsTxBase);
+    rxBase = MtsRead32(mapped, MtsRxBase);
+    irqStatus = MtsRead32(mapped, MtsIrqStatus);
+    clock = MtsRead32(mapped, MtsClock);
+    NdisMUnmapIoSpace(h, mapped, match->u.Memory.Length);
+
+    /* Keep M0's stage 3 format compatible with previous captures. */
+    NdisWriteErrorLogEntry(h, NDIS_ERROR_CODE_UNSUPPORTED_CONFIGURATION, 8,
+        MTS_DIAG_MARKER, (ULONG)3, s.MacStatus, s.MacConfig,
+        s.Filter, s.TxControl, s.RxControl, s.IrqMask);
+    /* Stage 6: inherited ring pointers, IRQ status and reference clock. */
+    NdisWriteErrorLogEntry(h, NDIS_ERROR_CODE_UNSUPPORTED_CONFIGURATION, 8,
+        MTS_DIAG_MARKER, (ULONG)6, txCurrent, rxCurrent,
+        txBase, rxBase, irqStatus, clock);
+    /* Stage 8: inherited MAC words and Linux baseline comparison flags. */
+    NdisWriteErrorLogEntry(h, NDIS_ERROR_CODE_UNSUPPORTED_CONFIGURATION, 5,
+        MTS_DIAG_MARKER, (ULONG)8, s.MacHigh, s.MacLow, MtsBaselineIssues(&s));
+
+    /* No independent glue-owner interface yet, so deliberately fail start
+     * regardless of how closely the inherited baseline matches Linux. */
+    return NDIS_STATUS_NOT_SUPPORTED;
+}
+
 static NDIS_STATUS MiniportInitialize(NDIS_HANDLE AdapterHandle, NDIS_HANDLE DriverContext,
                                       PNDIS_MINIPORT_INIT_PARAMETERS Params)
 {
@@ -2592,64 +2744,8 @@ static NDIS_STATUS MiniportInitialize(NDIS_HANDLE AdapterHandle, NDIS_HANDLE Dri
     A->DeviceId = (u16)(devven >> 16);
 
 
-    /* Baikal MTS M0: read-only hardware baseline. */
     if (devven == 0x90D8104DUL) {
-        ULONG bar0 = 0;
-        ULONG count = res ? res->Count : 0;
-        ULONG n;
-        PVOID mapped = NULL;
-
-        /* Never expose an MTS mapping through A->Regs: the legacy fail
-         * path writes a Yukon reset register whenever A->Regs is set. */
-        st = NDIS_STATUS_RESOURCE_CONFLICT;
-        if (NdisMGetBusData(AdapterHandle, PCI_WHICHSPACE_CONFIG, 0x10,
-                           &bar0, sizeof(bar0)) != sizeof(bar0) ||
-            (bar0 & 0x7U) != 0 || !res) {
-            NdisWriteErrorLogEntry(AdapterHandle,
-                NDIS_ERROR_CODE_UNSUPPORTED_CONFIGURATION, 3,
-                (ULONG)0x4D545330, (ULONG)1, bar0);
-            goto fail;
-        }
-        for (n = 0; n < count; ++n) {
-            PCM_PARTIAL_RESOURCE_DESCRIPTOR d = &res->PartialDescriptors[n];
-            if (d->Type != CmResourceTypeMemory ||
-                d->u.Memory.Start.QuadPart != (LONGLONG)(bar0 & ~0xFU) ||
-                d->u.Memory.Length != 0x1000)
-                continue;
-            st = NdisMMapIoSpace(&mapped, AdapterHandle,
-                                d->u.Memory.Start, d->u.Memory.Length);
-            if (st != NDIS_STATUS_SUCCESS) {
-                NdisWriteErrorLogEntry(AdapterHandle,
-                    NDIS_ERROR_CODE_RESOURCE_CONFLICT, 3,
-                    (ULONG)0x4D545330, (ULONG)2, (ULONG)st);
-                goto fail;
-            }
-            if (!mapped) {
-                st = NDIS_STATUS_RESOURCES;
-                goto fail;
-            }
-            {
-                PUCHAR b = (PUCHAR)mapped;
-                ULONG mac04 = READ_REGISTER_ULONG((volatile ULONG *)(b + 0x04));
-                ULONG mac08 = READ_REGISTER_ULONG((volatile ULONG *)(b + 0x08));
-                ULONG arl10 = READ_REGISTER_ULONG((volatile ULONG *)(b + 0x10));
-                ULONG tx34 = READ_REGISTER_ULONG((volatile ULONG *)(b + 0x34));
-                ULONG rx38 = READ_REGISTER_ULONG((volatile ULONG *)(b + 0x38));
-                ULONG mask54 = READ_REGISTER_ULONG((volatile ULONG *)(b + 0x54));
-                /* Diagnostic marker, stage 3, then offsets in the order above.
-                 * Deliberate failed start: there is no NDIS data path yet. */
-                NdisWriteErrorLogEntry(AdapterHandle,
-                    NDIS_ERROR_CODE_UNSUPPORTED_CONFIGURATION, 8,
-                    (ULONG)0x4D545330, (ULONG)3,
-                    mac04, mac08, arl10, tx34, rx38, mask54);
-            }
-            NdisMUnmapIoSpace(AdapterHandle, mapped, d->u.Memory.Length);
-            st = NDIS_STATUS_NOT_SUPPORTED;
-            goto fail;
-        }
-        NdisWriteErrorLogEntry(AdapterHandle,
-            NDIS_ERROR_CODE_RESOURCE_CONFLICT, 4,
-            (ULONG)0x4D545330, (ULONG)4, bar0, count);
+        st = MtsProbe(AdapterHandle, res);
         goto fail;
     }
 
