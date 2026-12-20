@@ -1,7 +1,11 @@
+
 name: Build PS4 AMD GPU Driver
 
 on:
   workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   build-gpu:
@@ -24,6 +28,57 @@ jobs:
           git config --global user.name "PS4 CI"
           git config --global user.email "ci@example.com"
 
+      - name: Cache WDK
+        uses: actions/cache@v4
+        with:
+          path: ~/dev/wdk
+          key: ps4-gpu-wdk-10.0.26100.6584-v1
+
+      - name: Download Windows WDK and SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          W="$HOME/dev/wdk"
+          VERSION="10.0.26100.6584"
+          TARGET="10.0.26100.0"
+
+          mkdir -p "$W"
+
+          if [ ! -f "$W/.ready-$VERSION" ]; then
+            for P in microsoft.windows.wdk.x64 microsoft.windows.sdk.cpp; do
+              curl -fL --retry 3 \
+                "https://api.nuget.org/v3-flatcontainer/$P/$VERSION/$P.$VERSION.nupkg" \
+                -o "$RUNNER_TEMP/$P.zip"
+
+              mkdir -p "$W/$P"
+              unzip -oq "$RUNNER_TEMP/$P.zip" -d "$W/$P"
+              rm "$RUNNER_TEMP/$P.zip"
+
+              for K in Include Lib; do
+                D="$W/$P/c/$K"
+
+                if [ -d "$D" ] && [ ! -d "$D/$TARGET" ]; then
+                  REAL="$(find "$D" -mindepth 1 -maxdepth 1 \
+                    -type d -name '10.*' -print -quit)"
+
+                  if [ -n "$REAL" ]; then
+                    mv "$REAL" "$D/$TARGET"
+                  fi
+                fi
+              done
+            done
+
+            test -f "$W/microsoft.windows.wdk.x64/c/Include/$TARGET/km/dispmprt.h"
+            touch "$W/.ready-$VERSION"
+          fi
+
+          test -f "$W/microsoft.windows.wdk.x64/c/Include/$TARGET/km/dispmprt.h"
+          test -f "$W/microsoft.windows.wdk.x64/c/Lib/$TARGET/km/x64/ntoskrnl.lib"
+
+          echo "WDK successfully installed"
+          du -sh "$W"
+
       - name: Build AMD GPU driver
         run: |
           cd windows/ps4gpu
@@ -35,3 +90,4 @@ jobs:
           name: PS4-AMD-GPU-Driver
           path: windows/ps4gpu/out/package/
           if-no-files-found: error
+          retention-days: 14
