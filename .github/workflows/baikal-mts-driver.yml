@@ -27,6 +27,7 @@ jobs:
           python3 windows/ps4gbe/tests/test_mts_txprobe.py
           python3 windows/ps4gbe/tests/test_mts_rxprobe.py
           python3 windows/ps4gbe/tests/test_mts_live.py
+          python3 windows/ps4gbe/tests/test_mts_net_batch.py
           python3 windows/ps4gbe/tests/check_driver_pe.py --self-test
 
   ethernet:
@@ -153,4 +154,5 @@ jobs:
           path: PS4-MTS-Ethernet-Test/
           if-no-files-found: error
           retention-days: 14
+
 
