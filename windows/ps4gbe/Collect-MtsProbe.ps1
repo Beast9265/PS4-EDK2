@@ -1,4 +1,4 @@
-# Read-only Windows PnP/NDIS diagnostics for Baikal MTS M0/M1.
+# Read-only Windows PnP/NDIS diagnostics for Baikal MTS M0-M2b.
 [CmdletBinding()]
 param(
     [ValidateRange(1,168)][int]$Hours = 24,
@@ -31,6 +31,8 @@ $Fields = @{
     18 = @('Reason','RegisterStatus','SGListBytes','DmaAlignment','Allocated','Freed','RawTotalBytes')
     19 = @('Extent','Reason','RawLow','RawHigh','RawLength','AlignedLow','UsableLength')
     20 = @('Reason','TXBaseBefore','RXBaseBefore','TXBaseAfter','RXBaseAfter','TX34','RX38')
+    21 = @('Reason','TXVerified','RXVerified','ZeroBytesVerified','TXRing','RXRing','RXPool')
+    22 = @('Reason','CapabilityCount','PCIeOffset','PCIeHeader','DeviceCapabilities','DeviceControlStatus','InterruptFlags')
 }
 function Read-HexLE32([string]$Hex, [int]$At) {
     [Convert]::ToUInt32(($Hex.Substring($At+6,2) + $Hex.Substring($At+4,2) +
@@ -42,7 +44,7 @@ function Get-MtsRecord([string]$Hex) {
     for ($i=0; $i+16 -le $Hex.Length; $i+=2) {
         if ($Hex.Substring($i,8) -ine '3053544D') { continue }
         $stage = Read-HexLE32 $Hex ($i+8)
-        if ($stage -lt 1 -or $stage -gt 20) { continue }
+        if ($stage -lt 1 -or $stage -gt 22) { continue }
         $stage = [int]$stage
         $names = $Fields[$stage]
         if ($i+16+8*$names.Count -gt $Hex.Length) { continue }
@@ -108,7 +110,7 @@ function Format-MtsRecord($Record) {
         $reasons = @('unpublished DMA qualification completed','hardware precondition rejected',
                      'DMA registration failed','unsupported DMA/CPU alignment','common buffer allocation failed',
                      'raw logical extent outside 32-bit address range','aligned subrange does not fit',
-                     'overlapping allocations','overlap with inherited ring','MAC engine or ring base changed')
+                     'overlapping allocations','overlap with inherited ring','MAC engine or ring base changed','descriptor or zero-fill readback mismatch')
         if ($why -lt $reasons.Count) { '  DMA result: {0}' -f $reasons[$why] }
         if ($Record.Stage -eq 18) {
             '  All buffers freed={0}; no DMA addresses published.' -f ($Record.Values.Allocated -eq $Record.Values.Freed)
@@ -119,6 +121,19 @@ function Format-MtsRecord($Record) {
         }
         if ($Record.Stage -eq 20) {
             '  Inherited ring bases unchanged={0}, controls idle={1}' -f (($Record.Values.TXBaseBefore -eq $Record.Values.TXBaseAfter) -and ($Record.Values.RXBaseBefore -eq $Record.Values.RXBaseAfter)),(($Record.Values.TX34 -eq 0) -and ($Record.Values.RX38 -eq 0))
+        }
+    }
+    if ($Record.Stage -eq 21) {
+        '  Descriptor verification passed={0} (CPU readback only; no hardware DMA)' -f (($Record.Values.Reason -eq 0) -and ($Record.Values.TXVerified -eq 256) -and ($Record.Values.RXVerified -eq 256) -and ($Record.Values.ZeroBytesVerified -eq 0xc6000))
+    }
+    if ($Record.Stage -eq 22) {
+        $why = $Record.Values.Reason
+        $reasons = @('PCIe capability chain read','no capability list','config read failed','not a type 0 header','malformed or cyclic capability list','no PCIe capability found')
+        if ($why -lt $reasons.Count) { '  PCI capability result: {0}' -f $reasons[$why] }
+        if ($why -eq 0) {
+            '  PCIe FLR advertised={0}, transactions pending={1} (sample only; not proof of DMA drain)' -f (($Record.Values.DeviceCapabilities -band 0x10000000) -ne 0),(($Record.Values.DeviceControlStatus -band 0x00200000) -ne 0)
+            $irq = $Record.Values.InterruptFlags
+            '  MSI present/enabled={0}/{1}, MSI-X present/enabled={2}/{3}' -f (($irq -band 1) -ne 0),(($irq -band 2) -ne 0),(($irq -band 4) -ne 0),(($irq -band 8) -ne 0)
         }
     }
     if ($Record.Stage -eq 8) {
@@ -137,7 +152,7 @@ if ($SelfTest) {
     $r = @(Get-MtsRecord '3053544D08000000010200000504030210000000')
     if ($r.Count -ne 1 -or $r[0].Values.BaselineIssues -ne 16) { throw 'stage 8 decode failed' }
     if (@(Get-MtsRecord '3053544D03000000').Count -ne 0) { throw 'truncated record accepted' }
-    if (@(Get-MtsRecord '3053544D1500000000000000').Count -ne 0) { throw 'unknown stage accepted' }
+    if (@(Get-MtsRecord '3053544D1700000000000000').Count -ne 0) { throw 'unknown stage accepted' }
     $r = @(Get-MtsRecord '3053544D09000000040000C200000000000000C20000000001000000')
     if ($r.Count -ne 1 -or $r[0].Stage -ne 9 -or $r[0].Values.BAR0Low -ne 3254779908 -or $r[0].Values.DecodeValid -ne 1) { throw 'stage 9 decode failed' }
     $r = @(Get-MtsRecord '3053544D0B00000000000000000000000300000003000000500491C80000000000000000')
@@ -161,7 +176,15 @@ if ($SelfTest) {
     $r = @(Get-MtsRecord '3053544d1400000000000000000000100040001000000010004000100000000000000000')
     if ($r.Count -ne 1 -or $r[0].Values.TXBaseAfter -ne 0x10000000 -or $r[0].Values.RX38 -ne 0) { throw 'stage 20 ring status decode failed' }
     if (((Format-MtsRecord $r[0]) -join ' ') -notmatch 'Inherited ring bases unchanged=True') { throw 'stage 20 formatted state missing' }
-    'MTS collector decode tests: 14 passed'
+    $r = @(Get-MtsRecord '3053544d1500000000000000000100000001000000600c00004000200040102000103020')
+    if ($r.Count -ne 1 -or $r[0].Values.TXVerified -ne 256 -or $r[0].Values.ZeroBytesVerified -ne 0xc6000) { throw 'stage 21 decode failed' }
+    if (((Format-MtsRecord $r[0]) -join ' ') -notmatch 'Descriptor verification passed=True') { throw 'stage 21 verification missing' }
+    $r = @(Get-MtsRecord '3053544d160000000000000003000000500000001060020000000010000020000f000000')
+    if ($r.Count -ne 1 -or $r[0].Values.PCIeOffset -ne 0x50 -or $r[0].Values.InterruptFlags -ne 15) { throw 'stage 22 decode failed' }
+    if (((Format-MtsRecord $r[0]) -join ' ') -notmatch 'FLR advertised=True, transactions pending=True') { throw 'stage 22 FLR status missing' }
+    $r = @(Get-MtsRecord '3053544d1600000004000000010000000000000000000000ffffffffffffffff00000000')
+    if (((Format-MtsRecord $r[0]) -join ' ') -match 'FLR advertised=') { throw 'invalid capability result decoded as valid' }
+    'MTS collector decode tests: 19 passed'
     return
 }
 & {
