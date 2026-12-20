@@ -26,6 +26,8 @@ $Fields = @{
     13 = @('SMI00','Control0C','Config30','Config74','Control78','ErrorControl9C','ConfigAC')
     14 = @('Reason','Step','PHYID2','PHYID3','Page','BMCR','LastSMI')
     15 = @('Reason','Step','MMD30_0147','BMSRFirst','BMSRSecond','MAC04After','LastSMI')
+    16 = @('Reason','Step','MmdBefore','MmdAfter','WriteAttempted','MAC04After','WaitCount')
+    17 = @('Reason','BMSRFirst','BMSRSecond','LastSMI','TX34','RX38','MAC04After')
 }
 function Read-HexLE32([string]$Hex, [int]$At) {
     [Convert]::ToUInt32(($Hex.Substring($At+6,2) + $Hex.Substring($At+4,2) +
@@ -37,7 +39,7 @@ function Get-MtsRecord([string]$Hex) {
     for ($i=0; $i+16 -le $Hex.Length; $i+=2) {
         if ($Hex.Substring($i,8) -ine '3053544D') { continue }
         $stage = Read-HexLE32 $Hex ($i+8)
-        if ($stage -lt 1 -or $stage -gt 15) { continue }
+        if ($stage -lt 1 -or $stage -gt 17) { continue }
         $stage = [int]$stage
         $names = $Fields[$stage]
         if ($i+16+8*$names.Count -gt $Hex.Length) { continue }
@@ -70,20 +72,30 @@ function Format-MtsRecord($Record) {
             '  Ethernet gate zero={0}; read-only sample is NOT an ownership/lifetime guarantee for DMA.' -f ($Record.Values.GateValue -eq 0)
         }
     }
-    if ($Record.Stage -eq 14 -or $Record.Stage -eq 15) {
+    if ($Record.Stage -ge 14 -and $Record.Stage -le 17) {
         $why = $Record.Values.Reason
         $reasons = @('reads completed','hardware baseline rejected','not PASSIVE_LEVEL',
                      'SMI all ones','SMI busy before command','SMI W1C clear failed',
                      'SMI completion timeout','SMI completion still busy','MMD reread failed',
-                     'unexpected PHY ID','unexpected PHY page/BMCR','command not allowlisted')
-        if ($why -lt $reasons.Count) { '  PHY result: {0}, step={1}' -f $reasons[$why],$Record.Values.Step }
-        if ($Record.Stage -eq 15) {
+                     'unexpected PHY ID','unexpected PHY page/BMCR','command not allowlisted',
+                     'unexpected MMD value, no data write','MMD readback not zero','invalid BMSR')
+        if ($why -lt $reasons.Count) { '  PHY result: {0}' -f $reasons[$why] }
+        if ($Record.Values.Contains('Step')) { '  Last attempted step: {0}' -f $Record.Values.Step }
+        if ($Record.Stage -eq 16) {
+            $m = $Record.Values.MAC04After
+            '  PHY restore write attempted={0}, verified zero={1}' -f ($Record.Values.WriteAttempted -ne 0),($Record.Values.MmdAfter -eq 0)
+            if ($m -ne [uint32]::MaxValue) {
+                $speed = @('10','100','1000','reserved/unknown')[($m -shr 2) -band 3]
+                '  MAC physical link={0}, speed field={1} Mbps, full duplex={2}' -f (($m -band 1) -ne 0),$speed,(($m -band 16) -ne 0)
+            }
+        }
+        if ($Record.Stage -eq 15 -or $Record.Stage -eq 17) {
             $m = $Record.Values.MMD30_0147
             $b = $Record.Values.BMSRSecond
-            if ($m -ne [uint32]::MaxValue) {
-                '  MMD30:0147 shutdown-residue bit4={0} (read only, not cleared)' -f (($m -band 16) -ne 0)
+            if ($Record.Stage -eq 15 -and $m -ne [uint32]::MaxValue) {
+                '  MMD30:0147 shutdown-residue bit4={0} (pre-restore sample)' -f (($m -band 16) -ne 0)
             }
-            if ($b -ne [uint32]::MaxValue -and $b -ne 0xffff) {
+            if ($b -ne [uint32]::MaxValue -and $b -ne 0xffff -and $b -ne 0) {
                 '  PHY BMSR current link={0}, autoneg complete={1} (not an NDIS indication)' -f (($b -band 4) -ne 0),(($b -band 32) -ne 0)
             }
         }
@@ -104,7 +116,7 @@ if ($SelfTest) {
     $r = @(Get-MtsRecord '3053544D08000000010200000504030210000000')
     if ($r.Count -ne 1 -or $r[0].Values.BaselineIssues -ne 16) { throw 'stage 8 decode failed' }
     if (@(Get-MtsRecord '3053544D03000000').Count -ne 0) { throw 'truncated record accepted' }
-    if (@(Get-MtsRecord '3053544D1000000000000000').Count -ne 0) { throw 'unknown stage accepted' }
+    if (@(Get-MtsRecord '3053544D1200000000000000').Count -ne 0) { throw 'unknown stage accepted' }
     $r = @(Get-MtsRecord '3053544D09000000040000C200000000000000C20000000001000000')
     if ($r.Count -ne 1 -or $r[0].Stage -ne 9 -or $r[0].Values.BAR0Low -ne 3254779908 -or $r[0].Values.DecodeValid -ne 1) { throw 'stage 9 decode failed' }
     $r = @(Get-MtsRecord '3053544D0B00000000000000000000000300000003000000500491C80000000000000000')
@@ -116,7 +128,12 @@ if ($SelfTest) {
     $r = @(Get-MtsRecord '3053544d0f000000000000000800000010000000497900004d790000180b000000804d79')
     if ($r.Count -ne 1 -or $r[0].Values.MMD30_0147 -ne 0x10 -or $r[0].Values.BMSRSecond -ne 0x794d) { throw 'stage 15 PHY decode failed' }
     if (((Format-MtsRecord $r[0]) -join ' ') -notmatch 'shutdown-residue bit4=True') { throw 'stage 15 formatted residue missing' }
-    'MTS collector decode tests: 9 passed'
+    $r = @(Get-MtsRecord '3053544d100000000000000007000000100000000000000001000000190b000001000000')
+    if ($r.Count -ne 1 -or $r[0].Values.MmdAfter -ne 0 -or $r[0].Values.WriteAttempted -ne 1) { throw 'stage 16 restore decode failed' }
+    if (((Format-MtsRecord $r[0]) -join ' ') -notmatch 'MAC physical link=True') { throw 'stage 16 formatted link missing' }
+    $r = @(Get-MtsRecord '3053544d1100000000000000697900006d79000000806d790000000000000000190b0000')
+    if ($r.Count -ne 1 -or $r[0].Values.BMSRSecond -ne 0x796d -or $r[0].Values.RX38 -ne 0) { throw 'stage 17 status decode failed' }
+    'MTS collector decode tests: 11 passed'
     return
 }
 & {
