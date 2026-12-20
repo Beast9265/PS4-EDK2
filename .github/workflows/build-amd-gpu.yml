@@ -1,3 +1,25 @@
+      - name: Configure LLVM Windows cross-compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          sudo apt-get update
+          sudo apt-get install -y \
+            clang-18 \
+            clang-tools-18 \
+            lld-18 \
+            llvm-18 \
+            llvm-18-dev
+
+          export PATH="/usr/lib/llvm-18/bin:$PATH"
+          echo "/usr/lib/llvm-18/bin" >> "$GITHUB_PATH"
+
+          command -v clang-cl
+          command -v lld-link
+
+          clang-cl --version
+          lld-link --version
+          llvm-config --version
 
 name: Build PS4 AMD GPU Driver
 
