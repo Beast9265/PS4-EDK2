@@ -24,6 +24,7 @@ jobs:
         run: |
           python3 windows/ps4gbe/tests/test_mts_probe.py
           python3 windows/ps4gbe/tests/test_mts_glue.py
+          python3 windows/ps4gbe/tests/check_driver_pe.py --self-test
 
   ethernet:
     needs: probe-tests
@@ -91,6 +92,12 @@ jobs:
           export WDK="$(cygpath -m ~/wdk)"
           bash windows/ps4gbe/build.sh
           bash windows/ps4gbe/glue/build.sh
+
+      - name: Validate both kernel PE images before packaging
+        shell: pwsh
+        run: |
+          python windows/ps4gbe/tests/check_driver_pe.py windows/ps4gbe/out/ps4gbe.sys windows/ps4gbe/glue/out/ps4mtsglue.sys
+          if ($LASTEXITCODE -ne 0) { throw 'Unsafe kernel PE image' }
 
       - name: Prepare unsigned test package
         shell: pwsh
