@@ -1,25 +1,3 @@
-      - name: Configure LLVM Windows cross-compiler
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          sudo apt-get update
-          sudo apt-get install -y \
-            clang-18 \
-            clang-tools-18 \
-            lld-18 \
-            llvm-18 \
-            llvm-18-dev
-
-          export PATH="/usr/lib/llvm-18/bin:$PATH"
-          echo "/usr/lib/llvm-18/bin" >> "$GITHUB_PATH"
-
-          command -v clang-cl
-          command -v lld-link
-
-          clang-cl --version
-          lld-link --version
-          llvm-config --version
 
 name: Build PS4 AMD GPU Driver
 
@@ -50,6 +28,77 @@ jobs:
           git config --global user.name "PS4 CI"
           git config --global user.email "ci@example.com"
 
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          sudo apt-get update
+          sudo apt-get install -y \
+            clang \
+            clang-tools \
+            llvm \
+            llvm-dev \
+            lld \
+            python3-venv \
+            ninja-build \
+            bison \
+            flex \
+            pkg-config \
+            g++-mingw-w64-x86-64-posix \
+            g++-mingw-w64-i686-posix \
+            mingw-w64-tools \
+            glslang-tools \
+            curl \
+            unzip
+
+      - name: Configure LLVM Windows cross-compiler
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          LLVM_BIN="$(/usr/bin/llvm-config --bindir)"
+
+          echo "LLVM directory: $LLVM_BIN"
+          echo "$LLVM_BIN" >> "$GITHUB_PATH"
+
+          export PATH="$LLVM_BIN:$PATH"
+
+          TOOLS="$RUNNER_TEMP/llvm-tools"
+          mkdir -p "$TOOLS"
+
+          if ! command -v clang-cl >/dev/null; then
+            ln -sf "$LLVM_BIN/clang" "$TOOLS/clang-cl"
+          fi
+
+          if ! command -v lld-link >/dev/null; then
+            ln -sf "$LLVM_BIN/lld" "$TOOLS/lld-link"
+          fi
+
+          export PATH="$TOOLS:$PATH"
+          echo "$TOOLS" >> "$GITHUB_PATH"
+
+          command -v clang-cl
+          command -v lld-link
+          command -v llvm-config
+
+          clang-cl --version
+          lld-link --version
+          llvm-config --version
+
+          # Verify Windows cross-compilation works.
+          printf 'int test(void) { return 0; }\n' \
+            > "$RUNNER_TEMP/compiler-test.c"
+
+          clang-cl /nologo /c \
+            --target=x86_64-pc-windows-msvc \
+            "$RUNNER_TEMP/compiler-test.c" \
+            "/Fo$RUNNER_TEMP/compiler-test.obj"
+
+          test -s "$RUNNER_TEMP/compiler-test.obj"
+
+          echo "LLVM cross-compiler successfully configured"
+
       - name: Cache WDK
         uses: actions/cache@v4
         with:
@@ -74,15 +123,22 @@ jobs:
                 -o "$RUNNER_TEMP/$P.zip"
 
               mkdir -p "$W/$P"
-              unzip -oq "$RUNNER_TEMP/$P.zip" -d "$W/$P"
+
+              unzip -oq "$RUNNER_TEMP/$P.zip" \
+                -d "$W/$P"
+
               rm "$RUNNER_TEMP/$P.zip"
 
               for K in Include Lib; do
                 D="$W/$P/c/$K"
 
                 if [ -d "$D" ] && [ ! -d "$D/$TARGET" ]; then
-                  REAL="$(find "$D" -mindepth 1 -maxdepth 1 \
-                    -type d -name '10.*' -print -quit)"
+                  REAL="$(find "$D" \
+                    -mindepth 1 \
+                    -maxdepth 1 \
+                    -type d \
+                    -name '10.*' \
+                    -print -quit)"
 
                   if [ -n "$REAL" ]; then
                     mv "$REAL" "$D/$TARGET"
@@ -92,6 +148,7 @@ jobs:
             done
 
             test -f "$W/microsoft.windows.wdk.x64/c/Include/$TARGET/km/dispmprt.h"
+
             touch "$W/.ready-$VERSION"
           fi
 
@@ -101,10 +158,53 @@ jobs:
           echo "WDK successfully installed"
           du -sh "$W"
 
-      - name: Build AMD GPU driver
+      - name: Verify build environment
+        shell: bash
         run: |
+          set -euo pipefail
+
+          echo "Compiler:"
+          clang-cl --version
+
+          echo "Linker:"
+          lld-link --version
+
+          echo "LLVM:"
+          llvm-config --version
+
+          echo "MinGW x64:"
+          x86_64-w64-mingw32-g++ --version
+
+          echo "MinGW x86:"
+          i686-w64-mingw32-g++ --version
+
+          echo "Available disk space:"
+          df -h
+
+          echo "Available memory:"
+          free -h
+
+          echo "CPU threads:"
+          nproc
+
+      - name: Build AMD GPU driver
+        shell: bash
+        run: |
+          set -euo pipefail
+
           cd windows/ps4gpu
           bash ci-build.sh
+
+      - name: Verify driver package
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          test -s windows/ps4gpu/out/package/ps4gpu.sys
+          test -s windows/ps4gpu/out/package/ps4gpu.inf
+
+          ls -lh windows/ps4gpu/out/package/
+          du -sh windows/ps4gpu/out/package/
 
       - name: Upload GPU driver
         uses: actions/upload-artifact@v4
@@ -112,4 +212,16 @@ jobs:
           name: PS4-AMD-GPU-Driver
           path: windows/ps4gpu/out/package/
           if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload kernel debugging symbols
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: PS4-AMD-GPU-Debug
+          path: |
+            windows/ps4gpu/out/ps4gpu.sys
+            windows/ps4gpu/out/ps4gpu.pdb
+            windows/ps4gpu/out/ps4gpu.map
+          if-no-files-found: ignore
           retention-days: 14
