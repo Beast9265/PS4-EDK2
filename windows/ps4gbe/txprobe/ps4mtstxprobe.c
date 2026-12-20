@@ -107,20 +107,21 @@ static NTSTATUS TxConsumeArm(BOOLEAN *armed)
     NTSTATUS status;
     struct { KEY_VALUE_PARTIAL_INFORMATION Info; ULONG Extra; } val;
     *armed = FALSE;
-    RtlInitUnicodeString(&path, L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\ps4mtstxprobe\\Parameters");
+    RtlInitUnicodeString(&path, L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\ps4mtstxprobe\\Parameters\\LiveArm");
     RtlInitUnicodeString(&name, L"RunTxOnce");
     InitializeObjectAttributes(&oa, &path, OBJ_CASE_INSENSITIVE | OBJ_KERNEL_HANDLE, NULL, NULL);
     status = ZwOpenKey(&key, KEY_QUERY_VALUE | KEY_SET_VALUE, &oa);
+    if (status==STATUS_OBJECT_NAME_NOT_FOUND || status==STATUS_OBJECT_PATH_NOT_FOUND) return STATUS_SUCCESS;
     if (!NT_SUCCESS(status)) return status;
     status = ZwQueryValueKey(key, &name, KeyValuePartialInformation, &val, sizeof(val), &size);
     if (NT_SUCCESS(status) && val.Info.Type == REG_DWORD && val.Info.DataLength == sizeof(ULONG)) {
         ULONG value;
         RtlCopyMemory(&value, val.Info.Data, sizeof(value));
         if (value == 1) {
-            /* Consume persistently before any BAR or DMA operation.
-             * Even a crash should not automatically repeat the test. */
+            /* Arm-TxOnce.ps1 creates LiveArm as a volatile key. Consume
+             * the arm before any BAR or DMA operation; cold reboot also
+             * removes it even if the driver never got here. */
             status = ZwSetValueKey(key, &name, 0, REG_DWORD, &zero, sizeof(zero));
-            if (NT_SUCCESS(status)) status = ZwFlushKey(key);
             if (NT_SUCCESS(status)) *armed = TRUE;
         } else if (value != 0) status = STATUS_INVALID_PARAMETER;
     } else if (NT_SUCCESS(status)) status = STATUS_INVALID_PARAMETER;
