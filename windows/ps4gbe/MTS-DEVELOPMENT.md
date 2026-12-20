@@ -464,3 +464,48 @@ The GPL-2.0 Windows driver uses documented hardware facts from the GPL-2.0
 Linux references above, with attribution. Linux has demonstrated traffic on
 its hardware, but its retained DMA model is not a Windows halt contract.
 M4a adds mocked cases for register readback, pointer restoration, unexpected progress, PCIe pending and the integrated gated path. M4a hardware results passed as recorded above. No DMA publication, MSI changes, offload activation or reset until the lifecycle safety gates pass.
+
+
+
+## M7 — native Ethernet over a split WDM/NDIS driver (experimental)
+
+M6 hardware report collected 2026-12-21 01:50:33 AEDT, owner 1.0.0.14:
+stage 39: published 1, seen 51, good 51, dropped 0, marker matched 1
+(length 74); stage 40 stop passed, pending 0, stable 8, retained 1;
+stage 41 all 256 addresses, ring padding and raw guard intact. Earlier
+M5 TX was captured at the remote Linux host. The two tests were isolated.
+
+M7 1.0.0.15 uses the same PCI function owner service `ps4mtstxprobe`
+(mode 3, volatile arm only) and a new root-enumerated NDIS 6.30 miniport
+`ps4mtsnet`. The network frontend is not a software NAT/vNIC: packets go
+via a private kernel-only copy ABI to the physical Ethernet controller.
+The boot-owned 32-bit coherent allocation contains disjoint 16 KiB-aligned
+TX/RX rings and pools. It is retained even on stop/fault. Only the exact
+qualified PCI resources are mapped; firmware and glue are unchanged.
+Both engines run masked, polled, single in-flight TX, RX ring recycled
+after copying; no interrupt, checksum, LSO, VLAN, or wake support. Only
+the inherited 1 Gb/s full duplex link is qualified. Source MAC is the
+physical MAC; software packet filtering is applied before indication,
+but hardware promiscuous/multicast filter behavior is still unverified.
+NDIS pause joins the worker's in-flight send and synchronous RESOURCES RX
+indication; NDIS buffers never become hardware DMA targets. Power change
+or fault terminally stops the generation. A cold power cycle is needed
+between tests. Native Linux MTS2 is the descriptor/doorbell reference.
+Stop/drain is still not provable; no IOMMU containment/FLR is known.
+This is not suitable for production or a data-bearing Windows install.
+
+Stages 44 (state 9 = both rings started, private interface enabled),
+45 (actual TX retire/RX copy counters), 46 (terminal fault/stop),
+47 (NDIS initialization status), 48 (start controls and current pointers).
+
+Hardware steps: full shutdown (`shutdown /s /t 0`, no hybrid/sleep);
+boot, install the new unarmed owner, arm once with `Arm-Live.ps1`,
+install the root frontend with `ps4mtsnet/install.ps1`; inspect
+`Get-NetAdapter`, `ipconfig /all`, and attempt DHCP/ARP/ping on the
+local wired LAN. Collect the updated `Collect-MtsProbe.ps1 -Hours 1`.
+If frontend fails to initialize, do not restart/remove the physical
+owner; collect and cold shut down. A subsequent cold boot intentionally
+has an unarmed physical owner and the installed frontend may show Code 10
+until arm and frontend restart; that is not hardware failure.
+Do not re-arm, change glue, suspend, hibernate, hot-remove, restart the
+physical device or install another physical driver while DMA is published.
