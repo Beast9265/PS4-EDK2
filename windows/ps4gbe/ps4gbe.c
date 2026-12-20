@@ -2542,8 +2542,8 @@ static NDIS_STATUS SetOffload(PADAPTER A, const NDIS_OFFLOAD_PARAMETERS *P, ULON
 /* Baikal MTS backend, M1 observation only. Hardware facts from the
  * Linux MTS2 baseline (meerzulee/linux-psx, 6.18-baikal-mts2) and
  * Gcsman110/ps4-mts-linux-driver's baikal-gbe-register-map.md.
- * M1a: only fixed SMI read transactions; no PHY data, MAC state, glue
- * or DMA writes are permitted here. */
+ * M1b: fixed SMI read transactions and the qualified MMD30:0147 restore;
+ * no MAC state, glue, PCI configuration or DMA writes are permitted here. */
 #define MTS_DIAG_MARKER 0x4D545330UL
 #define MTS_BAR_BYTES 0x1000U
 
@@ -2593,10 +2593,10 @@ static ULONG MtsRead32(PUCHAR mapped, enum mts_register reg)
     return READ_REGISTER_ULONG((volatile ULONG *)(mapped + reg));
 }
 
-/* PHY0 read-only transactions, following the Linux MTS2 SMI protocol.
- * The only MMIO write target is SMI00: W1C completion, a Clause 22 read,
- * or the fixed Clause 45 address/read pair for MMD30 register 0x0147.
- * No PHY data writes, no MAC/control/IRQ/ring writes, no DMA.
+/* PHY0 transactions, following the Linux MTS2 SMI protocol.
+ * The only MMIO write target is SMI00: W1C completion, Clause 22 reads,
+ * the fixed Clause 45 address/read pair and the qualified single zero
+ * data write for MMD30 register 0x0147. No MAC/control/IRQ/ring writes or DMA.
  * This probe runs synchronously during miniport initialization, before
  * any timer, other MDIO user or NDIS packet path exists. */
 #define MTS_SMI_DONE 0x8000UL
@@ -2615,19 +2615,26 @@ enum mts_phy_result {
     MtsPhyRereadFailed = 8,
     MtsPhyUnknownId = 9,
     MtsPhyUnexpectedPageOrControl = 10,
-    MtsPhyInvalidCommand = 11
+    MtsPhyInvalidCommand = 11,
+    MtsPhyUnexpectedMmd = 12,
+    MtsPhyRestoreMismatch = 13,
+    MtsPhyInvalidStatus = 14
 };
 
-static ULONG MtsMdioReadPhase(PUCHAR mapped, ULONG command, ULONG *value,
-                             ULONG *last)
+static ULONG MtsMdioPhase(PUCHAR mapped, ULONG command, ULONG *value,
+                          ULONG *last, int allowRestore, ULONG *issued)
 {
     ULONG raw;
     *value = MTS_PHY_UNKNOWN;
-    /* A closed allowlist rules out all PHY data-write commands. */
+    if (issued) *issued = 0;
+    /* One qualified write is permitted only by the restore path. */
     switch (command) {
     case 0x4200UL: case 0x4300UL: case 0x5f00UL:
     case 0x4000UL: case 0x4100UL:
     case 0x01471e20UL: case 0x00001ee0UL:
+        break;
+    case 0x00001e60UL:
+        if (!allowRestore || !issued) return MtsPhyInvalidCommand;
         break;
     default:
         return MtsPhyInvalidCommand;
@@ -2642,6 +2649,8 @@ static ULONG MtsMdioReadPhase(PUCHAR mapped, ULONG command, ULONG *value,
     raw = *last = MtsRead32(mapped, MtsSmi);
     if (raw == MTS_PHY_UNKNOWN || (raw & (MTS_SMI_DONE | MTS_SMI_BUSY)))
         return MtsPhyClearFailed;
+    /* Log an attempted write even if completion subsequently times out. */
+    if (issued) *issued = 1;
     WRITE_REGISTER_ULONG((volatile ULONG *)(mapped + MtsSmi), command);
 
     /* Init runs at PASSIVE_LEVEL. No unbounded spins or IRQL elevation.
@@ -2669,6 +2678,96 @@ static ULONG MtsMdioReadPhase(PUCHAR mapped, ULONG command, ULONG *value,
     }
     *value = raw >> 16;
     return MtsPhyOk;
+}
+
+static ULONG MtsMdioReadPhase(PUCHAR mapped, ULONG command, ULONG *value,
+                             ULONG *last)
+{
+    return MtsMdioPhase(mapped, command, value, last, 0, NULL);
+}
+
+/* M1b, after M1a qualified the exact PHY, page, control and native MMD
+ * contents in this same synchronous initialize invocation. Only 0x0010
+ * may be changed, to zero; 0 is already restored. Never mask unknown bits
+ * or retry a failed write. Use the native address phase again before
+ * the write, as in Linux MTS2. This is volatile PHY state, not firmware. */
+static void MtsPhyRestore(NDIS_HANDLE h, PUCHAR mapped, ULONG before,
+                          ULONG priorBmsr, ULONG priorSmi)
+{
+    ULONG reason = MtsPhyOk, step = 0, attempted = 0, waits = 0;
+    ULONG after = MTS_PHY_UNKNOWN, bmsr1 = MTS_PHY_UNKNOWN, bmsr2 = MTS_PHY_UNKNOWN;
+    ULONG raw = priorSmi, scratch, mac = MTS_PHY_UNKNOWN, tx, rx;
+
+    if (before != 0x10U && before != 0U) {
+        reason = MtsPhyUnexpectedMmd;
+        goto done;
+    }
+    if (priorBmsr == 0 || priorBmsr >= 0xffffU) {
+        reason = MtsPhyInvalidStatus;
+        goto done;
+    }
+    mac = MtsRead32(mapped, MtsMacStatus);
+    if ((mac & ~0x1dUL) != 0xb00UL ||
+        MtsRead32(mapped, MtsTxControl) || MtsRead32(mapped, MtsRxControl)) {
+        reason = MtsPhyUnsafeBaseline;
+        goto done;
+    }
+
+#define MTS_RESTORE_READ(number, command, destination) do { \
+        step = (number); \
+        reason = MtsMdioReadPhase(mapped, (command), &(destination), &raw); \
+        if (reason != MtsPhyOk) goto done; \
+    } while (0)
+    if (before == 0x10U) {
+        MTS_RESTORE_READ(1, 0x01471e20UL, scratch);
+        step = 2;
+        /* Only this call has permission to write PHY data. No write if
+         * the engine controls changed since the initial qualification. */
+        if (MtsRead32(mapped, MtsTxControl) || MtsRead32(mapped, MtsRxControl)) {
+            reason = MtsPhyUnsafeBaseline;
+            goto done;
+        }
+        reason = MtsMdioPhase(mapped, 0x00001e60UL, &scratch, &raw, 1, &attempted);
+        if (reason != MtsPhyOk)
+            goto done;
+    }
+    MTS_RESTORE_READ(3, 0x01471e20UL, scratch);
+    MTS_RESTORE_READ(4, 0x00001ee0UL, after);
+    if (after != 0) {
+        reason = MtsPhyRestoreMismatch;
+        goto done;
+    }
+    /* Carrier may be delayed or absent (unplugged cable). Wait at most
+     * twenty nominal 50 ms sleeps, never retry the PHY setting. */
+    step = 5;
+    for (;;) {
+        mac = MtsRead32(mapped, MtsMacStatus);
+        if (mac == MTS_PHY_UNKNOWN) {
+            reason = MtsPhyBusError;
+            goto done;
+        }
+        if ((mac & 1U) || waits == 20)
+            break;
+        NdisMSleep(50000);
+        ++waits;
+    }
+    MTS_RESTORE_READ(6, 0x4100UL, bmsr1);
+    MTS_RESTORE_READ(7, 0x4100UL, bmsr2);
+    if (bmsr2 == 0 || bmsr2 >= 0xffffU)
+        reason = MtsPhyInvalidStatus;
+    mac = MtsRead32(mapped, MtsMacStatus);
+    if ((mac & ~0x1dUL) != 0xb00UL && reason == MtsPhyOk)
+        reason = MtsPhyUnsafeBaseline;
+#undef MTS_RESTORE_READ
+done:
+    tx = MtsRead32(mapped, MtsTxControl);
+    rx = MtsRead32(mapped, MtsRxControl);
+    if ((tx || rx) && reason == MtsPhyOk)
+        reason = MtsPhyUnsafeBaseline;
+    NdisWriteErrorLogEntry(h, NDIS_ERROR_CODE_UNSUPPORTED_CONFIGURATION, 9,
+        MTS_DIAG_MARKER, (ULONG)16, reason, step, before, after, attempted, mac, waits);
+    NdisWriteErrorLogEntry(h, NDIS_ERROR_CODE_UNSUPPORTED_CONFIGURATION, 9,
+        MTS_DIAG_MARKER, (ULONG)17, reason, bmsr1, bmsr2, raw, tx, rx, mac);
 }
 
 static void MtsPhyProbe(NDIS_HANDLE h, PUCHAR mapped, const MTS_BASELINE *s,
@@ -2729,6 +2828,8 @@ done:
         MTS_DIAG_MARKER, (ULONG)14, reason, step, id2, id3, page, bmcr, raw);
     NdisWriteErrorLogEntry(h, NDIS_ERROR_CODE_UNSUPPORTED_CONFIGURATION, 9,
         MTS_DIAG_MARKER, (ULONG)15, reason, step, mmd, bmsr1, bmsr2, macAfter, raw);
+    if (reason == MtsPhyOk)
+        MtsPhyRestore(h, mapped, mmd, bmsr2, raw);
 }
 
 /* Baikal owns a 4 KiB resource, not the Sky2 register aperture.
