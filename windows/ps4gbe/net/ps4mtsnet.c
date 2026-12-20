@@ -26,7 +26,7 @@ typedef struct {
     HANDLE Thread;
     NDIS_SPIN_LOCK Lock;
     KEVENT Wake, Idle;
-    volatile LONG Paused, Stopping, Shutdown;
+    volatile LONG Paused, Stopping, Shutdown, Quiesced;
     PNET_BUFFER_LIST Head,Tail;
     ULONG Queued,Filter,Lookahead,McCount;
     UCHAR Mac[6],Mc[NET_MCAST][6];
@@ -148,7 +148,8 @@ static BOOLEAN Running(NET_ADAPTER *a)
 {
     return !InterlockedCompareExchange(&a->Paused,0,0)&&
            !InterlockedCompareExchange(&a->Stopping,0,0)&&
-           !InterlockedCompareExchange(&a->Shutdown,0,0);
+           !InterlockedCompareExchange(&a->Shutdown,0,0)&&
+           !InterlockedCompareExchange(&a->Quiesced,0,0);
 }
 static void AppendNbl(PNET_BUFFER_LIST *head,PNET_BUFFER_LIST *tail,PNET_BUFFER_LIST n)
 {
@@ -332,10 +333,32 @@ static NTSTATUS Exchange(NET_ADAPTER *a,ULONG count)
         return STATUS_DEVICE_DATA_ERROR;
     return STATUS_SUCCESS;
 }
+/* Administrator-only, volatile one-shot request, polled at PASSIVE_LEVEL.
+ * No new public device IOCTL or automatic stop/restart behavior. */
+static BOOLEAN NetConsumeStopArm(void)
+{
+    UNICODE_STRING path,name;
+    OBJECT_ATTRIBUTES oa;
+    HANDLE key;
+    ULONG size,zero=0,value=0;
+    struct { KEY_VALUE_PARTIAL_INFORMATION Info; ULONG Extra; } val;
+    RtlInitUnicodeString(&path,L"\\Registry\\Machine\\System\\CurrentControlSet\\Services\\ps4mtsnet\\Parameters\\StopArm");
+    RtlInitUnicodeString(&name,L"RunStopOnce");
+    InitializeObjectAttributes(&oa,&path,OBJ_CASE_INSENSITIVE|OBJ_KERNEL_HANDLE,NULL,NULL);
+    NTSTATUS status=ZwOpenKey(&key,KEY_QUERY_VALUE|KEY_SET_VALUE,&oa);
+    if(!NT_SUCCESS(status)) return FALSE;
+    status=ZwQueryValueKey(key,&name,KeyValuePartialInformation,&val,sizeof(val),&size);
+    if(NT_SUCCESS(status)&&val.Info.Type==REG_DWORD&&val.Info.DataLength==sizeof(value))
+        RtlCopyMemory(&value,val.Info.Data,sizeof(value));
+    if(value==1) status=ZwSetValueKey(key,&name,0,REG_DWORD,&zero,sizeof(zero));
+    ZwClose(key);
+    return value==1&&NT_SUCCESS(status);
+}
 static VOID Worker(PVOID ctx)
 {
     NET_ADAPTER *a=ctx;
     ULONG emptyRun=0,hotPolls=0;
+    ULONGLONG nextStopCheck=0;
     for(;;) {
         if(!Running(a)) {
             AbortJobs(a,NDIS_STATUS_PAUSED);
@@ -344,6 +367,19 @@ static VOID Worker(PVOID ctx)
             if(InterlockedCompareExchange(&a->Stopping,0,0)) break;
             KeWaitForSingleObject(&a->Wake,Executive,KernelMode,FALSE,NULL);
             continue;
+        }
+        ULONGLONG now=KeQueryInterruptTime();
+        if(now>=nextStopCheck) {
+            nextStopCheck=now+10000000ULL;
+            if(NetConsumeStopArm()) {
+                InterlockedExchange(&a->Quiesced,1);
+                Link(a,FALSE);
+                AbortJobs(a,NDIS_STATUS_MEDIA_DISCONNECTED);
+                NTSTATUS status=CallOwner(a,IOCTL_MTS_NET_STOP,NULL,0,NULL,0,NULL);
+                NdisWriteErrorLogEntry(a->Handle,NDIS_ERROR_CODE_UNSUPPORTED_CONFIGURATION,
+                    3,0x4d545330UL,53UL,(ULONG)status);
+                continue;
+            }
         }
         ULONG count=0, priorDone=a->DoneSeq;
         BOOLEAN activity=FALSE;
@@ -398,7 +434,8 @@ static VOID Send(NDIS_HANDLE ctx,PNET_BUFFER_LIST list,NDIS_PORT_NUMBER port,ULO
         NET_BUFFER_LIST_NEXT_NBL(n)=NULL;
         NDIS_STATUS s=NDIS_STATUS_SUCCESS;
         NdisAcquireSpinLock(&a->Lock);
-        if(!Running(a)) s=NDIS_STATUS_PAUSED;
+        if(InterlockedCompareExchange(&a->Quiesced,0,0)) s=NDIS_STATUS_MEDIA_DISCONNECTED;
+        else if(!Running(a)) s=NDIS_STATUS_PAUSED;
         else if(!a->Connected) s=NDIS_STATUS_MEDIA_DISCONNECTED;
         else if(a->Queued>=NET_QUEUE) { ++a->TxQueueDrop; s=NDIS_STATUS_RESOURCES; }
         else {
@@ -559,7 +596,7 @@ static NDIS_STATUS Oid(NDIS_HANDLE ctx,PNDIS_OID_REQUEST r)
     case OID_GEN_TRANSMIT_BUFFER_SPACE: case OID_GEN_RECEIVE_BUFFER_SPACE: v=256*1536; break;
     case OID_GEN_VENDOR_ID: v=((ULONG)a->Mac[0]<<24)|((ULONG)a->Mac[1]<<16)|((ULONG)a->Mac[2]<<8); break;
     case OID_GEN_VENDOR_DESCRIPTION: src="PS4 Baikal native MTS Ethernet"; size=sizeof("PS4 Baikal native MTS Ethernet"); break;
-    case OID_GEN_VENDOR_DRIVER_VERSION: v=0x10010; break;
+    case OID_GEN_VENDOR_DRIVER_VERSION: v=0x10011; break;
     case OID_GEN_DRIVER_VERSION: v=(NDIS_MINIPORT_MAJOR_VERSION<<8)|NDIS_MINIPORT_MINOR_VERSION; size=sizeof(USHORT); break;
     case OID_GEN_CURRENT_PACKET_FILTER: v=a->Filter; break;
     case OID_GEN_MAC_OPTIONS: v=NDIS_MAC_OPTION_COPY_LOOKAHEAD_DATA|NDIS_MAC_OPTION_TRANSFERS_NOT_PEND|NDIS_MAC_OPTION_NO_LOOPBACK; break;
@@ -733,4 +770,5 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT driver,PUNICODE_STRING path)
     return NdisMRegisterMiniportDriver(driver,path,NULL,&c,&DriverHandle)==NDIS_STATUS_SUCCESS?
         STATUS_SUCCESS:STATUS_UNSUCCESSFUL;
 }
+
 
