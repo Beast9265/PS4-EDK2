@@ -592,3 +592,50 @@ bidirectional throughput, extended duration under load, CPU usage and
 shutdown/power state safety. DMA containment (IVRS/functional reset)
 remains unproven; do not enable automatic live initialization, free
 published DMA, or test sleep/hibernate simply because throughput passed.
+
+
+
+## M9 — controlled terminal DMA stop (1.0.0.17)
+
+M8 gigabit throughput is hardware-reported. Preserve its DMA configuration,
+batch size, queue and scheduling. M9 adds a deliberately manual test,
+not permanent boot activation. Both owner and frontend must be 1.0.0.17,
+private ABI v3; old one-shot diagnostic modes remain unchanged.
+
+1. Full shutdown from the old live driver, then cold boot. Use the
+   existing test-signing installers for the owner and NDIS frontend;
+   arm the new owner once before restarting/installing the frontend.
+   Glue, original GPU/firmware/CKS packages do not need updating.
+2. Verify DHCP and traffic at normal speed. Stop any speed test, save
+   work, stay at the local console, and do not sleep, unplug, restart,
+   disable or uninstall devices during the experiment.
+3. From the extracted package root run
+   `powershell -NoProfile -ExecutionPolicy Bypass -File .\ps4mtsnet\Measure-Stop.ps1`.
+   Ethernet intentionally disconnects; no restart within the same boot.
+4. Run `powershell -NoProfile -ExecutionPolicy Bypass -File .\Collect-MtsProbe.ps1`
+   and save/send the report before a full shutdown (`shutdown /s /t 0`).
+
+The frontend consumes an administrator-set volatile one-shot request at
+PASSIVE_LEVEL, stops accepting NBLs, disconnects and returns CPU-owned
+jobs. The owner rejects additional exchanges, drains the published TX
+prefix (up to one second), writes the proven STOP controls, and polls
+for zero controls (up to one second). Eight spaced samples must show
+unchanged bases/cursors, zero controls, expected mask and no PCIe
+Transactions Pending. All TX descriptors must be idle, all RX buffer
+addresses intact, both ring paddings and both raw canaries intact.
+A power/PnP invalidation interrupts the measurement. Config reads use
+the existing PCI read-config method; the deadlines bound polling, not
+lower-stack IRP completion. This is only a controlled local experiment.
+
+Stage 50: reason 0 clean observation; 1 precondition; 2 drain timeout or
+invalid descriptor; 3 invalidation/layout failure; 4 stop timeout;
+5 invalid config or pending transactions; 6 unstable readback; 7 guard
+failure. Stage 51: guard status 0, TXIdle=256, RXAddresses=256,
+RingPadding=1, RawGuard=1, Retained=1 expected. Stage 52: TXSubmitted
+equals TXCompleted, ring bases and cursors recorded. Stage 53:
+frontend IOCTL result zero. Stage 46 Fault=9 and Active=0 indicates
+intentional terminal stop; other results require review.
+These observations do NOT establish bus-master quiescence or a DMA
+fence. No reset, PCI config write, rebase, resume or free is performed;
+the original common buffer and references stay retained for the boot.
+Automatic startup remains gated pending physical evidence.
