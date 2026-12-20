@@ -1,4 +1,4 @@
-# Read-only Windows PnP/NDIS diagnostics for Baikal MTS M0-M4a.
+# Read-only Windows PnP/NDIS diagnostics for Baikal MTS M0-M5.
 [CmdletBinding()]
 param(
     [ValidateRange(1,168)][int]$Hours = 24,
@@ -43,6 +43,11 @@ $Fields = @{
     30 = @('Reason','TX34','RX38','MaskBefore','MaskAfter','TXPointerStable','RXPointerStable')
     31 = @('Reason','TXOriginal','RXOriginal','TXRebased','RXRebased','TXRestored','RXRestored')
     32 = @('Phase','Reason','PCIeOffset','Samples','PendingSamples','FirstControlStatus','LastControlStatus')
+    33 = @('ArmStatus','Armed','ReachedState','BarStatus','GateStatus','PCICommand','Link')
+    34 = @('Reason','Published','Completed','Polls','TXCurrent','Word0','Word2')
+    35 = @('StopReason','TXControl','RXControl','PendingSamples','StableSamples','Mask','Retained')
+    36 = @('GuardStatus','Word1','Word3','IdleEntries','FrameIntact','RawGuard','Retained')
+    37 = @('Reason','RingBus','FrameBus','RawBytes','PCICommand','Link','GateStatus')
 }
 function Read-HexLE32([string]$Hex, [int]$At) {
     [Convert]::ToUInt32(($Hex.Substring($At+6,2) + $Hex.Substring($At+4,2) +
@@ -54,7 +59,7 @@ function Get-MtsRecord([string]$Hex) {
     for ($i=0; $i+16 -le $Hex.Length; $i+=2) {
         if ($Hex.Substring($i,8) -ine '3053544D') { continue }
         $stage = Read-HexLE32 $Hex ($i+8)
-        if ($stage -lt 1 -or $stage -gt 32) { continue }
+        if ($stage -lt 1 -or $stage -gt 37) { continue }
         $stage = [int]$stage
         $names = $Fields[$stage]
         if ($i+16+8*$names.Count -gt $Hex.Length) { continue }
@@ -180,6 +185,18 @@ function Format-MtsRecord($Record) {
     if ($Record.Stage -eq 32) {
         '  PCIe idle pending samples: phase={0}, reason={1}, samples={2}, pending={3}; not proof of active DMA drain.' -f $Record.Values.Phase,$Record.Values.Reason,$Record.Values.Samples,$Record.Values.PendingSamples
     }
+    if ($Record.Stage -eq 33) {
+        '  TX diagnostic: arm status=0x{0:X8}, armed={1}, reached state={2}' -f $Record.Values.ArmStatus,$Record.Values.Armed,$Record.Values.ReachedState
+    }
+    if ($Record.Stage -eq 34) {
+        '  Live TX test: reason={0}, published={1}, completed={2}, polls={3}' -f $Record.Values.Reason,$Record.Values.Published,$Record.Values.Completed,$Record.Values.Polls
+    }
+    if ($Record.Stage -eq 35) {
+        '  Live stop: reason={0}, pending samples={1}, stable samples={2}, retained={3}; cold power cycle required.' -f $Record.Values.StopReason,$Record.Values.PendingSamples,$Record.Values.StableSamples,$Record.Values.Retained
+    }
+    if ($Record.Stage -eq 36) {
+        '  Live buffer guards: reason={0}, idle entries={1}, frame intact={2}, raw guard={3}' -f $Record.Values.GuardStatus,$Record.Values.IdleEntries,$Record.Values.FrameIntact,$Record.Values.RawGuard
+    }
     if ($Record.Stage -eq 8) {
         $issues = $Record.Values.BaselineIssues
         if ($issues -eq 0) { '  Matches the Linux MAC/ring-control comparison, NOT proof of safe DMA or glue ownership.' }
@@ -196,7 +213,7 @@ if ($SelfTest) {
     $r = @(Get-MtsRecord '3053544D08000000010200000504030210000000')
     if ($r.Count -ne 1 -or $r[0].Values.BaselineIssues -ne 16) { throw 'stage 8 decode failed' }
     if (@(Get-MtsRecord '3053544D03000000').Count -ne 0) { throw 'truncated record accepted' }
-    if (@(Get-MtsRecord '3053544D2100000000000000').Count -ne 0) { throw 'unknown stage accepted' }
+    if (@(Get-MtsRecord '3053544D2600000000000000').Count -ne 0) { throw 'unknown stage accepted' }
     $r = @(Get-MtsRecord '3053544D09000000040000C200000000000000C20000000001000000')
     if ($r.Count -ne 1 -or $r[0].Stage -ne 9 -or $r[0].Values.BAR0Low -ne 3254779908 -or $r[0].Values.DecodeValid -ne 1) { throw 'stage 9 decode failed' }
     $r = @(Get-MtsRecord '3053544D0B00000000000000000000000300000003000000500491C80000000000000000')
@@ -248,7 +265,17 @@ if ($SelfTest) {
     if ($r.Count -ne 1 -or $r[0].Values.TXOriginal -ne 0x10000fa0 -or $r[0].Values.RXRestored -ne 1) { throw 'stage 31 decode failed' }
     $r = @(Get-MtsRecord '3053544d20000000020000000000000080000000080000000000000010090b0010090b00')
     if (((Format-MtsRecord $r[0]) -join ' ') -notmatch 'phase=2, reason=0, samples=8, pending=0') { throw 'stage 32 decode failed' }
-    'MTS collector decode tests: 29 passed'
+    $r = @(Get-MtsRecord '3053544d21000000000000000100000009000000000000000000000046051000190b0000')
+    if ($r.Count -ne 1 -or $r[0].Values.ReachedState -ne 9) { throw 'TX arm record decode failed' }
+    $r = @(Get-MtsRecord '3053544d2200000000000000010000000100000001000000104000203c0000b000000000')
+    if (((Format-MtsRecord $r[0]) -join ' ') -notmatch 'published=1, completed=1') { throw 'TX completion decode failed' }
+    $r = @(Get-MtsRecord '3053544d230000000000000000000000000000000000000008000000faff7f0001000000')
+    if ($r.Count -ne 1 -or $r[0].Values.StableSamples -ne 8) { throw 'TX stop decode failed' }
+    $r = @(Get-MtsRecord '3053544d24000000000000000080002000000000ff000000010000000100000001000000')
+    if ($r.Count -ne 1 -or $r[0].Values.IdleEntries -ne 255) { throw 'TX guard decode failed' }
+    $r = @(Get-MtsRecord '3053544d250000000000000000400020008000200090000046051000190b000000000000')
+    if ($r.Count -ne 1 -or $r[0].Values.RawBytes -ne 0x9000) { throw 'TX prepublication decode failed' }
+    'MTS collector decode tests: 34 passed'
     return
 }
 & {
