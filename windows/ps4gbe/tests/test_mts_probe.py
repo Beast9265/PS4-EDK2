@@ -9,6 +9,9 @@ source = (Path(__file__).resolve().parents[1] / "ps4gbe.c").read_text()
 begin = source.index("/* Baikal MTS backend, M1 observation only.")
 end = source.index("static NDIS_STATUS MiniportInitialize(", begin)
 probe = source[begin:end]
+life_begin = source.index("/* M3a: prove the NDIS registration", end)
+life_end = source.index("static void sky2_hw_down(", life_begin)
+lifecycle = source[life_begin:life_end]
 
 # Only SMI command writes are permitted by the mock; no other writes or DMA API.
 preamble = r'''#include <stdint.h>
@@ -44,8 +47,8 @@ typedef struct { ULONG Count; CM_PARTIAL_RESOURCE_DESCRIPTOR PartialDescriptors[
 #define NDIS_ERROR_CODE_RESOURCE_CONFLICT 10
 #define NDIS_ERROR_CODE_UNSUPPORTED_CONFIGURATION 11
 static ULONG regs[1024], pci[64];
-static unsigned reads, maps, unmaps, fail_off, map_mode, stage_count[23], lastissues, lastBarHigh, lastBarValid;
-static ULONG phy_log[4][7], dma_log[5][7];
+static unsigned reads, maps, unmaps, fail_off, map_mode, stage_count[27], lastissues, lastBarHigh, lastBarValid;
+static ULONG phy_log[4][7], dma_log[5][7], lifecycle_log[4][7];
 static unsigned dma_mode, dma_registered, dma_deregistered, dma_alloc_calls, dma_allocated, dma_freed;
 static ULONG dma_corrupt_mode;
 static ULONG dma_lengths[4]; static ULONGLONG dma_raw[4];
@@ -156,20 +159,132 @@ static void NdisWriteErrorLogEntry(NDIS_HANDLE h, int err, ULONG n, ...) {
     (void)h; (void)err; va_list v; va_start(v,n);
     /* Marker has type unsigned long in the host test, Windows ULONG on target. */
     assert(va_arg(v,unsigned long)==0x4d545330UL); ULONG stage=va_arg(v,ULONG);
-    assert(stage>=1 && stage<=22); ++stage_count[stage];
-    const unsigned expected[]={0,3,3,8,4,7,8,7,5,7,0,0,0,9,9,9,9,9,9,9,9,9,9}; assert(n==expected[stage]);
+    assert(stage>=1 && stage<=26); ++stage_count[stage];
+    const unsigned expected[]={0,3,3,8,4,7,8,7,5,7,0,0,0,9,9,9,9,9,9,9,9,9,9,9,9,9,9}; assert(n==expected[stage]);
     for (ULONG i=2;i<n;i++) {
         ULONG x=va_arg(v,ULONG);
         if(stage==8 && i==4) lastissues=x;
         if(stage==9 && i==5) lastBarHigh=x;
         if(stage==9 && i==6) lastBarValid=x;
         if(stage>=14 && stage<=17) phy_log[stage-14][i-2]=x;
-        if(stage>=18) dma_log[stage-18][i-2]=x;
+        if(stage>=18 && stage<=22) dma_log[stage-18][i-2]=x;
+        if(stage>=23) lifecycle_log[stage-23][i-2]=x;
     }
     va_end(v);
 }
 '''
+lifecycle_shim = r'''// Minimal host shim to exercise the real MTS NDIS storage/lifetime code.
+#define NormalPoolPriority 1U
+#define NDIS_OBJECT_TYPE_DEFAULT 2U
+#define NET_BUFFER_LIST_POOL_PARAMETERS_REVISION_1 3U
+#define NDIS_SIZEOF_NET_BUFFER_LIST_POOL_PARAMETERS_REVISION_1 4U
+#define NDIS_PROTOCOL_ID_DEFAULT 5U
+#define NDIS_OBJECT_TYPE_MINIPORT_ADAPTER_GENERAL_ATTRIBUTES 6U
+#define NDIS_MINIPORT_ADAPTER_GENERAL_ATTRIBUTES_REVISION_2 7U
+#define NDIS_SIZEOF_MINIPORT_ADAPTER_GENERAL_ATTRIBUTES_REVISION_2 8U
+#define NdisMedium802_3 9U
+#define NdisPhysicalMedium802_3 10U
+#define MediaConnectStateDisconnected 11U
+#define MediaDuplexStateUnknown 12U
+#define NDIS_MAC_OPTION_COPY_LOOKAHEAD_DATA 13U
+#define NDIS_MAC_OPTION_TRANSFERS_NOT_PEND 14U
+#define NDIS_MAC_OPTION_NO_LOOPBACK 15U
+#define NDIS_PACKET_TYPE_DIRECTED 16U
+#define NDIS_PACKET_TYPE_MULTICAST 17U
+#define NDIS_PACKET_TYPE_ALL_MULTICAST 18U
+#define NDIS_PACKET_TYPE_BROADCAST 19U
+#define NDIS_PACKET_TYPE_PROMISCUOUS 20U
+#define NET_IF_ACCESS_BROADCAST 21U
+#define NET_IF_DIRECTION_SENDRECEIVE 22U
+#define NET_IF_CONNECTION_DEDICATED 23U
+#define IF_TYPE_ETHERNET_CSMACD 24U
+#define NDIS_STATISTICS_XMIT_OK_SUPPORTED 25U
+#define NDIS_STATISTICS_RCV_OK_SUPPORTED 26U
+#define NDIS_STATISTICS_XMIT_ERROR_SUPPORTED 27U
+#define NDIS_STATISTICS_RCV_ERROR_SUPPORTED 28U
+#define NDIS_STATISTICS_RCV_NO_BUFFER_SUPPORTED 29U
+#define NDIS_STATISTICS_DIRECTED_FRAMES_RCV_SUPPORTED 30U
+#define NDIS_STATISTICS_MULTICAST_FRAMES_RCV_SUPPORTED 31U
+#define NDIS_STATISTICS_BROADCAST_FRAMES_RCV_SUPPORTED 32U
+#define NDIS_STATISTICS_DIRECTED_FRAMES_XMIT_SUPPORTED 33U
+#define NDIS_STATISTICS_MULTICAST_FRAMES_XMIT_SUPPORTED 34U
+#define NDIS_STATISTICS_BROADCAST_FRAMES_XMIT_SUPPORTED 35U
+#define NDIS_STATISTICS_BYTES_RCV_SUPPORTED 36U
+#define NDIS_STATISTICS_BYTES_XMIT_SUPPORTED 37U
+#define NDIS_STATISTICS_GEN_STATISTICS_SUPPORTED 38U
+#define NdisPauseFunctionsUnsupported 39U
+#include <stdlib.h>
+#define FALSE 0
+#define ETH_ALEN 6
+#define ETH_DATA_LEN 1500
+#define MAX_MCAST 32
+#define PS4GBE_TAG 42
+#define NDIS_STATUS_INVALID_DATA 4
+#define NDIS_LINK_SPEED_UNKNOWN UINT64_MAX
+#define NdisMoveMemory(d,s,n) memcpy(d,s,n)
+typedef struct {ULONG Type,Revision,Size;} OBJ_HEADER;
+typedef struct { OBJ_HEADER Header; ULONG ProtocolId,fAllocateNetBuffer,PoolTag; } NET_BUFFER_LIST_POOL_PARAMETERS;
+typedef struct _NB {PUCHAR data; ULONG length; struct _NB *next;} NB,*PNET_BUFFER;
+typedef struct {NDIS_HANDLE SourceHandle; NB nb;} NBL,*PNET_BUFFER_LIST;
+#define NET_BUFFER_LIST_FIRST_NB(nbl) (&(nbl)->nb)
+#define NET_BUFFER_NEXT_NB(nb) ((nb)->next)
+#define NET_BUFFER_DATA_LENGTH(nb) ((nb)->length)
+typedef struct {
+    OBJ_HEADER Header;
+    ULONG MediaType,PhysicalMediumType,MtuSize,MediaConnectState,MediaDuplexState,LookaheadSize;
+    ULONGLONG MaxXmitLinkSpeed,MaxRcvLinkSpeed,XmitLinkSpeed,RcvLinkSpeed;
+    void *PowerManagementCapabilitiesEx;
+    ULONG MacOptions,SupportedPacketFilters,MaxMulticastListSize,MacAddressLength;
+    UCHAR PermanentMacAddress[6],CurrentMacAddress[6];
+    ULONG AccessType,DirectionType,ConnectionType,IfType,IfConnectorPresent,SupportedStatistics,SupportedPauseFunctions;
+    ULONG *SupportedOidList,SupportedOidListLength;
+} NDIS_MINIPORT_ADAPTER_GENERAL_ATTRIBUTES,*PNDIS_MINIPORT_ADAPTER_ATTRIBUTES;
+typedef ULONG *PNDIS_OID;
+static const ULONG gMtsSupportedOids[]={1,2,3};
+typedef struct {
+    NDIS_HANDLE AdapterHandle,NblPool;
+    MTS_DMA_STATE *MtsDma;
+    PUCHAR MtsRxIndication, RxMdl[256];
+    PNET_BUFFER_LIST RxNbl[256];
+    UCHAR PermAddr[6],CurrAddr[6];
+    ULONG Paused,Halting,TxLock,PollLock,OptRxLoan,OptRxCsum,OptTxCsum,OptLso,CsumRx,CsumTx,LsoOn;
+} ADAPTER,*PADAPTER;
+static unsigned lm, ln, lpool, lmem, lspin, alloc_calls, fail_mem, fail_mdl, fail_nbl, fail_buf, fail_attr, fail_pool, reset_queries;
+static int ValidEther(const UCHAR *a) {return !(a[0]&1) && (a[0]|a[1]|a[2]|a[3]|a[4]|a[5]);}
+static void MtsResetInterfaceProbe(NDIS_HANDLE h) {(void)h; ++reset_queries;}
+static void *NdisAllocateMemoryWithTagPriority(NDIS_HANDLE h,ULONG n,ULONG tag,ULONG pri) {
+    (void)h;(void)tag;(void)pri; if(++alloc_calls==fail_mem) return NULL;
+    ++lmem; return calloc(1,n);
+}
+static void NdisFreeMemory(void *p,ULONG n,ULONG flags) {(void)n;(void)flags;assert(lmem);--lmem;free(p);}
+static void *NdisAllocateNetBufferListPool(NDIS_HANDLE h,NET_BUFFER_LIST_POOL_PARAMETERS *pp) {
+    (void)h;assert(pp->fAllocateNetBuffer); if(fail_pool) return NULL; ++lpool; return &lpool;
+}
+static void NdisFreeNetBufferListPool(void *p) {assert(p==&lpool && lpool==1 && ln==0);--lpool;}
+static PUCHAR NdisAllocateMdl(NDIS_HANDLE h,PUCHAR p,ULONG n) {
+    (void)h; assert(n==0x600); if(lm+1==fail_mdl)return NULL; ++lm;return p;
+}
+static void NdisFreeMdl(PUCHAR p) {assert(p && lm);--lm;}
+static PNET_BUFFER_LIST NdisAllocateNetBufferAndNetBufferList(void *pool,ULONG c,ULONG b,PUCHAR mdl,ULONG off,ULONG n) {
+    (void)c;(void)b;assert(pool==&lpool && mdl && off==0 && n==0x600);
+    if(ln+1==fail_nbl)return NULL;
+    NBL *r=calloc(1,sizeof *r);++ln;r->nb.data=mdl;r->nb.length=n;return r;
+}
+static void NdisFreeNetBufferList(PNET_BUFFER_LIST p) {assert(p && ln);--ln;free(p);}
+static PUCHAR NdisGetDataBuffer(PNET_BUFFER nb,ULONG n,void *storage,ULONG align,ULONG off) {
+    assert(n==0x600 && !storage && align==1 && !off);
+    return ln==fail_buf ? NULL : nb->data;
+}
+static NDIS_STATUS NdisMSetMiniportAttributes(NDIS_HANDLE h,PNDIS_MINIPORT_ADAPTER_ATTRIBUTES gen) {
+    (void)h;assert(gen->MediaConnectState==MediaConnectStateDisconnected &&
+        gen->XmitLinkSpeed==NDIS_LINK_SPEED_UNKNOWN && gen->RcvLinkSpeed==NDIS_LINK_SPEED_UNKNOWN &&
+        gen->PowerManagementCapabilitiesEx==NULL && gen->PermanentMacAddress[0]==2);
+    return fail_attr ? NDIS_STATUS_INVALID_DATA : NDIS_STATUS_SUCCESS;
+}
+static void NdisFreeSpinLock(ULONG *p) {(void)p; ++lspin;}
+'''
 cases = r'''static NDIS_RESOURCE_LIST r;
+#define MtsProbe(h,r) MtsProbeEx(h,r,NULL,NULL)
 static void setup(void) {
     memset(pci,0,sizeof pci); memset(regs,0,sizeof regs); memset(stage_count,0,sizeof stage_count);
     maps=unmaps=reads=map_mode=lastissues=lastBarHigh=lastBarValid=0; fail_off=~0U;
@@ -313,13 +428,51 @@ int main(void) {
     pci[0x0c/4]=0x00010000; MtsPciCapabilities(NULL,pci[1]); assert(dma_log[4][0]==3);
     pci[0x0c/4]=0; pci[0x34/4]=0; MtsPciCapabilities(NULL,pci[1]); assert(dma_log[4][0]==4);
     pci[0x34/4]=0x50; pci[0x50/4]=0x00025410; MtsPciCapabilities(NULL,pci[1]); assert(dma_log[4][0]==4);
-    puts("MTS probe tests: M0-M2b passed");
+    /* M3a: retain only a completely verified unpublished generation.
+     * Halt/failure cleanup must free every extent and deregister exactly once. */
+    MTS_DMA_STATE held = {0}; UCHAR mac[6]={0};
+    dma_setup(12); assert(MtsProbeEx(NULL,&r,&held,mac)==0 &&
+        dma_log[0][0]==0 && dma_allocated==4 && dma_freed==0 && !dma_deregistered && held.Dma && unmaps==1);
+    assert(mac[0]==2 && mac[1]==1 && mac[2]==2 && mac[3]==3 && mac[4]==4 && mac[5]==5);
+    assert(MtsFreeUnpublishedDma(NULL,held.Extent,held.Dma)==4 && dma_freed==4 && dma_deregistered==1);
+    held=(MTS_DMA_STATE){0}; dma_setup(4);
+    assert(MtsProbeEx(NULL,&r,&held,mac)==3 && !held.Dma && dma_freed==2 && dma_deregistered==1);
+    held=(MTS_DMA_STATE){0}; dma_setup(1); dma_corrupt_mode=2;
+    assert(MtsProbeEx(NULL,&r,&held,mac)==3 && !held.Dma && dma_freed==4 && dma_deregistered==1);
+    /* Actual storage start/cleanup tested against mock NDIS APIs.
+     * No fake hardware actions, all buffers private. */
+    for (unsigned mode=0;mode<8;mode++) {
+        dma_setup(12);
+        lm=ln=lpool=lspin=alloc_calls=reset_queries=0;
+        fail_mem=fail_mdl=fail_nbl=fail_buf=fail_attr=fail_pool=0;
+        ADAPTER *a=calloc(1,sizeof *a); lmem=1;
+        if(mode==1) fail_mem=1;
+        if(mode==2) fail_mem=2;
+        if(mode==3) fail_pool=1;
+        if(mode==4) fail_mdl=17;
+        if(mode==5) fail_nbl=17;
+        if(mode==6) fail_buf=17;
+        if(mode==7) fail_attr=1;
+        NDIS_STATUS st=MtsStartAdapter(a,&r);
+        if(mode==0) {
+            assert(st==0 && a->Paused && lm==256 && ln==256 && lpool==1 &&
+                lifecycle_log[1][1]==256 && lifecycle_log[1][2]==256 && lifecycle_log[1][3]==256 &&
+                dma_freed==0 && a->MtsDma->Dma);
+            MtsLogLifecycle(a,2); assert(lifecycle_log[2][0]==2);
+        } else assert(st!=0);
+        MtsFreeAdapter(a);
+        assert(lm==0 && ln==0 && lpool==0 && lmem==0 && lspin==2 &&
+            dma_freed==dma_allocated && dma_registered==dma_deregistered);
+        if(mode==0) assert(lifecycle_log[3][0]==256 && lifecycle_log[3][1]==256 &&
+            lifecycle_log[3][2]==4 && lifecycle_log[3][3]==1);
+    }
+    puts("MTS probe tests: M0-M3a passed");
 }
 '''
 with tempfile.TemporaryDirectory(prefix="ps4-mts-probe-") as tmp:
     p = Path(tmp) / "probe.c"
     exe = Path(tmp) / "probe"
-    p.write_text(preamble + probe + cases)
+    p.write_text(preamble + probe + lifecycle_shim + lifecycle + cases)
     subprocess.run([os.environ.get("CC", "gcc"), "-std=c11", "-Wall", "-Wextra",
                     "-Werror", "-fsanitize=undefined", "-fno-sanitize-recover=all",
                     str(p), "-o", str(exe)], check=True)
