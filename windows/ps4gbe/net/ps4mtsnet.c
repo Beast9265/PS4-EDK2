@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-only
  * Baikal native Ethernet: NDIS 6 frontend to the boot-lifetime DMA owner.
  * One kernel polling thread, bounded NBL queue, independent copied RX
- * buffers. No DMA mappings, offloads, VLAN or power-resume in M7.
+ * buffers. No DMA mappings, offloads, VLAN or power-resume in M8.
  */
 #include <ntifs.h> /* ZwWaitForSingleObject thread-join declaration */
 #include <ndis.h>
@@ -9,7 +9,16 @@
 #define NET_TAG 'nTmP'
 #define NET_FILTERS (NDIS_PACKET_TYPE_DIRECTED|NDIS_PACKET_TYPE_MULTICAST|NDIS_PACKET_TYPE_ALL_MULTICAST|NDIS_PACKET_TYPE_BROADCAST|NDIS_PACKET_TYPE_PROMISCUOUS)
 #define NET_MCAST 32U
-#define NET_QUEUE 64U
+#define NET_QUEUE 256U
+#define NO_JOB NET_QUEUE
+typedef struct {
+    PNET_BUFFER_LIST Nbl;
+    PNET_BUFFER Next;
+    ULONG Outstanding;
+    NDIS_STATUS Status;
+    BOOLEAN Finished;
+} NET_JOB;
+typedef struct { ULONG Job, Length, Class; } NET_TRACK;
 typedef struct {
     NDIS_HANDLE Handle, Pool;
     PDEVICE_OBJECT Target;
@@ -22,11 +31,19 @@ typedef struct {
     ULONG Queued,Filter,Lookahead,McCount;
     UCHAR Mac[6],Mc[NET_MCAST][6];
     volatile LONG Connected;
-    MTS_NET_FRAME Tx,Rx;
-    UCHAR RxCopy[MTS_NET_MAX_FRAME];
-    PMDL Mdl;
-    PNET_BUFFER_LIST Nbl;
-    ULONGLONG TxOk,RxOk,TxErr,RxDrop,TxBytes,RxBytes;
+    MTS_NET_BATCH_IN *Tx;
+    MTS_NET_BATCH_OUT *Rx;
+    PMDL Mdl[MTS_NET_BATCH];
+    PNET_BUFFER_LIST Nbl[MTS_NET_BATCH];
+    /* Worker-owned NBL and per-descriptor ledgers. The queue protected
+     * by Lock is separate from these records. DMA never uses either.
+     * A job is completed only when all of its NBs have retired. */
+    NET_JOB Jobs[NET_QUEUE];
+    NET_TRACK Track[MTS_NET_TX_LIMIT];
+    ULONG JobHead,JobTail,JobCount,JobFill;
+    ULONG TrackHead,TrackTail,TrackCount,SentSeq,DoneSeq,LastRxDrop;
+    BOOLEAN Synced;
+    ULONGLONG TxOk,RxOk,TxErr,RxDrop,TxBytes,RxBytes,TxQueueDrop;
     ULONGLONG TxClass[3],RxClass[3],TxClassBytes[3],RxClassBytes[3];
 } NET_ADAPTER;
 static NDIS_HANDLE DriverHandle;
@@ -45,7 +62,7 @@ static const NDIS_OID Oids[]={
     OID_802_3_CURRENT_ADDRESS,OID_802_3_MULTICAST_LIST,OID_802_3_MAXIMUM_LIST_SIZE,
     OID_GEN_STATISTICS,OID_GEN_INTERRUPT_MODERATION,OID_PNP_SET_POWER,OID_PNP_QUERY_POWER
 };
-static NTSTATUS CallOwner(NET_ADAPTER *a,ULONG code,PVOID in,ULONG ni,PVOID out,ULONG no)
+static NTSTATUS CallOwner(NET_ADAPTER *a,ULONG code,PVOID in,ULONG ni,PVOID out,ULONG no,ULONG_PTR *actual)
 {
     IO_STATUS_BLOCK ios={0};
     KEVENT event;
@@ -58,13 +75,16 @@ static NTSTATUS CallOwner(NET_ADAPTER *a,ULONG code,PVOID in,ULONG ni,PVOID out,
         KeWaitForSingleObject(&event,Executive,KernelMode,FALSE,NULL);
         s=ios.Status;
     }
-    if(NT_SUCCESS(s)&&ios.Information!=no) return STATUS_DEVICE_DATA_ERROR;
+    if(NT_SUCCESS(s)) {
+        if(ios.Information>no||(!actual&&ios.Information!=no)) return STATUS_DEVICE_DATA_ERROR;
+        if(actual) *actual=ios.Information;
+    }
     return s;
 }
 static NTSTATUS Info(NET_ADAPTER *a,MTS_NET_INFO *i)
 {
     RtlZeroMemory(i,sizeof(*i));
-    NTSTATUS s=CallOwner(a,IOCTL_MTS_NET_INFO,NULL,0,i,sizeof(*i));
+    NTSTATUS s=CallOwner(a,IOCTL_MTS_NET_INFO,NULL,0,i,sizeof(*i),NULL);
     if(NT_SUCCESS(s)&&(i->Version!=MTS_NET_VERSION||!i->Active||
         i->Fault||(i->Mac[0]&1U)||!(i->Mac[0]|i->Mac[1]|i->Mac[2]|i->Mac[3]|i->Mac[4]|i->Mac[5])))
         s=STATUS_DEVICE_NOT_READY;
@@ -83,7 +103,7 @@ static NTSTATUS Connect(NET_ADAPTER *a)
     s=IoGetDeviceObjectPointer(&name,FILE_READ_DATA,&a->File,&a->Target);
     if(!NT_SUCCESS(s)) goto out;
     s=Info(a,&info);
-    if(NT_SUCCESS(s)) RtlCopyMemory(a->Mac,info.Mac,6);
+    if(NT_SUCCESS(s)) { RtlCopyMemory(a->Mac,info.Mac,6); a->LastRxDrop=info.RxDropped; }
 out:
     if(links) ExFreePool(links);
     return s;
@@ -112,20 +132,17 @@ static ULONG Classify(const UCHAR *p)
     for(ULONG i=0;i<6;++i) if(p[i]!=0xff) return 1;
     return 2;
 }
-static BOOLEAN Accept(NET_ADAPTER *a,const UCHAR *p)
+/* The caller holds Lock. */
+static BOOLEAN AcceptLocked(NET_ADAPTER *a,const UCHAR *p,ULONG c)
 {
-    BOOLEAN ok=FALSE;
-    ULONG c=Classify(p);
-    NdisAcquireSpinLock(&a->Lock);
     ULONG f=a->Filter;
-    if(f&NDIS_PACKET_TYPE_PROMISCUOUS) ok=TRUE;
-    else if(c==2) ok=(f&NDIS_PACKET_TYPE_BROADCAST)!=0;
-    else if(c==0) ok=(f&NDIS_PACKET_TYPE_DIRECTED)&&RtlCompareMemory(p,a->Mac,6)==6;
-    else if(f&NDIS_PACKET_TYPE_ALL_MULTICAST) ok=TRUE;
-    else if(f&NDIS_PACKET_TYPE_MULTICAST)
-        for(ULONG j=0;j<a->McCount;++j) if(RtlCompareMemory(p,a->Mc[j],6)==6) { ok=TRUE; break; }
-    NdisReleaseSpinLock(&a->Lock);
-    return ok;
+    if(f&NDIS_PACKET_TYPE_PROMISCUOUS) return TRUE;
+    if(c==2) return (f&NDIS_PACKET_TYPE_BROADCAST)!=0;
+    if(c==0) return (f&NDIS_PACKET_TYPE_DIRECTED)&&RtlCompareMemory(p,a->Mac,6)==6;
+    if(f&NDIS_PACKET_TYPE_ALL_MULTICAST) return TRUE;
+    if(f&NDIS_PACKET_TYPE_MULTICAST)
+        for(ULONG j=0;j<a->McCount;++j) if(RtlCompareMemory(p,a->Mc[j],6)==6) return TRUE;
+    return FALSE;
 }
 static BOOLEAN Running(NET_ADAPTER *a)
 {
@@ -133,33 +150,39 @@ static BOOLEAN Running(NET_ADAPTER *a)
            !InterlockedCompareExchange(&a->Stopping,0,0)&&
            !InterlockedCompareExchange(&a->Shutdown,0,0);
 }
-static void Count(NET_ADAPTER *a,BOOLEAN tx, const UCHAR *p,ULONG n)
+static void AppendNbl(PNET_BUFFER_LIST *head,PNET_BUFFER_LIST *tail,PNET_BUFFER_LIST n)
 {
-    ULONG c=Classify(p);
-    NdisAcquireSpinLock(&a->Lock);
-    if(tx) { ++a->TxOk; a->TxBytes+=n; ++a->TxClass[c]; a->TxClassBytes[c]+=n; }
-    else { ++a->RxOk; a->RxBytes+=n; ++a->RxClass[c]; a->RxClassBytes[c]+=n; }
-    NdisReleaseSpinLock(&a->Lock);
+    NET_BUFFER_LIST_NEXT_NBL(n)=NULL;
+    if(*tail) NET_BUFFER_LIST_NEXT_NBL(*tail)=n; else *head=n;
+    *tail=n;
 }
-static void RxPoll(NET_ADAPTER *a,ULONG budget)
+static void RxBatch(NET_ADAPTER *a)
 {
-    for(ULONG j=0;j<budget&&Running(a);++j) {
-        NTSTATUS s=CallOwner(a,IOCTL_MTS_NET_RX,NULL,0,&a->Rx,sizeof(a->Rx));
-        if(s==STATUS_NO_MORE_ENTRIES) break;
-        if(!NT_SUCCESS(s)) { Link(a,FALSE); break; }
-        ULONG n=a->Rx.Length;
-        if(n<14||n>MTS_NET_MAX_FRAME||!Accept(a,a->Rx.Data)) {
-            if(!n) { NdisAcquireSpinLock(&a->Lock); ++a->RxDrop; NdisReleaseSpinLock(&a->Lock); }
-            continue;
-        }
-        if(!Running(a)) break;
-        RtlCopyMemory(a->RxCopy,a->Rx.Data,n);
-        PNET_BUFFER nb=NET_BUFFER_LIST_FIRST_NB(a->Nbl);
-        NET_BUFFER_DATA_LENGTH(nb)=n;
-        NET_BUFFER_LIST_STATUS(a->Nbl)=NDIS_STATUS_SUCCESS;
-        Count(a,FALSE,a->RxCopy,n);
-        NdisMIndicateReceiveNetBufferLists(a->Handle,a->Nbl,0,1,NDIS_RECEIVE_FLAGS_RESOURCES);
-        NET_BUFFER_DATA_LENGTH(nb)=0;
+    PNET_BUFFER_LIST head=NULL,tail=NULL;
+    ULONG count=0;
+    NdisAcquireSpinLock(&a->Lock);
+    a->RxDrop+=(ULONG)(a->Rx->Info.RxDropped-a->LastRxDrop);
+    a->LastRxDrop=a->Rx->Info.RxDropped;
+    for(ULONG j=0;j<a->Rx->RxCount&&Running(a);++j) {
+        MTS_NET_FRAME *f=&a->Rx->Frame[j];
+        ULONG len=f->Length;
+        if(len<14||len>MTS_NET_MAX_FRAME) { ++a->RxDrop; continue; }
+        ULONG c=Classify(f->Data);
+        if(!AcceptLocked(a,f->Data,c)) continue;
+        PNET_BUFFER_LIST n=a->Nbl[j];
+        NET_BUFFER_DATA_LENGTH(NET_BUFFER_LIST_FIRST_NB(n))=len;
+        NET_BUFFER_LIST_STATUS(n)=NDIS_STATUS_SUCCESS;
+        ++a->RxOk; a->RxBytes+=len; ++a->RxClass[c]; a->RxClassBytes[c]+=len;
+        AppendNbl(&head,&tail,n);
+        ++count;
+    }
+    NdisReleaseSpinLock(&a->Lock);
+    /* BatchOut is ordinary CPU memory, not DMA. RESOURCES returns all
+     * NBLs synchronously, before the next IOCTL can overwrite the batch. */
+    if(head) NdisMIndicateReceiveNetBufferLists(a->Handle,head,0,count,NDIS_RECEIVE_FLAGS_RESOURCES);
+    for(ULONG j=0;j<a->Rx->RxCount;++j) {
+        NET_BUFFER_LIST_NEXT_NBL(a->Nbl[j])=NULL;
+        NET_BUFFER_DATA_LENGTH(NET_BUFFER_LIST_FIRST_NB(a->Nbl[j]))=0;
     }
 }
 static PNET_BUFFER_LIST Pop(NET_ADAPTER *a)
@@ -181,73 +204,186 @@ static void Complete(NET_ADAPTER *a,PNET_BUFFER_LIST n,NDIS_STATUS s,ULONG flags
     NET_BUFFER_LIST_STATUS(n)=s;
     NdisMSendNetBufferListsComplete(a->Handle,n,flags);
 }
-/* The worker is the sole sender and receiver. A send is completed only
- * after hardware retires its descriptor; an in-flight packet is bounded. */
-static NDIS_STATUS Transmit(NET_ADAPTER *a,PNET_BUFFER_LIST n)
+/* All job/descriptor bookkeeping belongs to this single PASSIVE worker.
+ * The ring counters are modulo 2^32 and the live window is bounded. */
+static VOID FinishJobs(NET_ADAPTER *a)
 {
-    for(PNET_BUFFER b=NET_BUFFER_LIST_FIRST_NB(n);b;b=NET_BUFFER_NEXT_NB(b)) {
-        MTS_NET_INFO i;
-        ULONG len=NET_BUFFER_DATA_LENGTH(b);
-        if(!Running(a)) return NDIS_STATUS_PAUSED;
-        if(len<14||len>MTS_NET_MAX_FRAME) return NDIS_STATUS_INVALID_LENGTH;
-        PUCHAR data=NdisGetDataBuffer(b,len,a->Tx.Data,1,0);
-        if(!data) return NDIS_STATUS_RESOURCES;
-        if(data!=a->Tx.Data) RtlCopyMemory(a->Tx.Data,data,len);
-        a->Tx.Length=len;
-        if(!NT_SUCCESS(Info(a,&i))||i.Link!=0xb19U) return NDIS_STATUS_MEDIA_DISCONNECTED;
-        /* A previous in-flight send can remain when a pause occurs.
-         * Wait for its retirement before publishing any new descriptor. */
-        ULONGLONG start=KeQueryInterruptTime();
-        while(i.Submitted!=i.Completed) {
-            if(!Running(a)) return NDIS_STATUS_PAUSED;
-            if(KeQueryInterruptTime()-start>11000000ULL||!NT_SUCCESS(Info(a,&i))) return NDIS_STATUS_FAILURE;
-            RxPoll(a,8);
-            LARGE_INTEGER d; d.QuadPart=-10000;
-            KeDelayExecutionThread(KernelMode,FALSE,&d);
+    PNET_BUFFER_LIST head=NULL,tail=NULL;
+    while(a->JobCount) {
+        NET_JOB *j=&a->Jobs[a->JobTail];
+        if(!j->Finished||j->Outstanding) break;
+        PNET_BUFFER_LIST n=j->Nbl;
+        NET_BUFFER_LIST_STATUS(n)=j->Status;
+        if(j->Status!=NDIS_STATUS_SUCCESS) {
+            NdisAcquireSpinLock(&a->Lock); ++a->TxErr; NdisReleaseSpinLock(&a->Lock);
         }
-        ULONG expected=i.Completed+1;
-        NTSTATUS s=CallOwner(a,IOCTL_MTS_NET_TX,&a->Tx,sizeof(a->Tx),NULL,0);
-        if(!NT_SUCCESS(s)) return NDIS_STATUS_FAILURE;
-        start=KeQueryInterruptTime();
-        for(;;) {
-            if(!NT_SUCCESS(Info(a,&i))) return NDIS_STATUS_FAILURE;
-            if(i.Completed==expected) { Count(a,TRUE,a->Tx.Data,len); break; }
-            if(!Running(a)) return NDIS_STATUS_PAUSED;
-            if(KeQueryInterruptTime()-start>11000000ULL) return NDIS_STATUS_FAILURE;
-            RxPoll(a,8);
-            LARGE_INTEGER d; d.QuadPart=-10000;
-            KeDelayExecutionThread(KernelMode,FALSE,&d);
-        }
+        AppendNbl(&head,&tail,n);
+        RtlZeroMemory(j,sizeof(*j));
+        a->JobTail=(a->JobTail+1U)%NET_QUEUE;
+        --a->JobCount;
     }
-    return NDIS_STATUS_SUCCESS;
+    if(head) NdisMSendNetBufferListsComplete(a->Handle,head,0);
+}
+static VOID AbortJobs(NET_ADAPTER *a,NDIS_STATUS status)
+{
+    PNET_BUFFER_LIST head=NULL,tail=NULL,n;
+    ULONG failed=0;
+    while(a->JobCount) {
+        NET_JOB *j=&a->Jobs[a->JobTail];
+        NET_BUFFER_LIST_STATUS(j->Nbl)=status;
+        AppendNbl(&head,&tail,j->Nbl);
+        RtlZeroMemory(j,sizeof(*j));
+        a->JobTail=(a->JobTail+1U)%NET_QUEUE;
+        --a->JobCount; ++failed;
+    }
+    a->JobHead=a->JobTail=0; a->JobFill=NO_JOB;
+    a->TrackHead=a->TrackTail=a->TrackCount=0; a->Synced=FALSE;
+    /* No NDIS buffer is exposed to the DMA controller; the owner retains
+     * its pool and may retire already-published copies after a pause. */
+    NdisAcquireSpinLock(&a->Lock);
+    n=a->Head; a->Head=a->Tail=NULL; a->Queued=0;
+    NdisReleaseSpinLock(&a->Lock);
+    while(n) {
+        PNET_BUFFER_LIST next=NET_BUFFER_LIST_NEXT_NBL(n);
+        NET_BUFFER_LIST_STATUS(n)=status;
+        AppendNbl(&head,&tail,n); ++failed; n=next;
+    }
+    if(failed&&status!=NDIS_STATUS_PAUSED) {
+        NdisAcquireSpinLock(&a->Lock); a->TxErr+=failed; NdisReleaseSpinLock(&a->Lock);
+    }
+    if(head) NdisMSendNetBufferListsComplete(a->Handle,head,0);
+}
+static void FinishFill(NET_ADAPTER *a,NET_JOB *j,NDIS_STATUS status)
+{
+    j->Finished=TRUE; j->Next=NULL; j->Status=status; a->JobFill=NO_JOB;
+}
+static ULONG FillBatch(NET_ADAPTER *a)
+{
+    ULONG count=0, examined=0;
+    while(count<MTS_NET_BATCH&&a->TrackCount<MTS_NET_TX_LIMIT&&
+          examined<NET_QUEUE&&Running(a)) {
+        if(a->JobFill==NO_JOB) {
+            if(a->JobCount==NET_QUEUE) break;
+            PNET_BUFFER_LIST n=Pop(a);
+            if(!n) break;
+            ULONG slot=a->JobHead;
+            NET_JOB *j=&a->Jobs[slot];
+            RtlZeroMemory(j,sizeof(*j));
+            j->Nbl=n; j->Next=NET_BUFFER_LIST_FIRST_NB(n);
+            j->Status=NDIS_STATUS_SUCCESS;
+            a->JobFill=slot; a->JobHead=(slot+1U)%NET_QUEUE; ++a->JobCount;
+            if(!j->Next) { FinishFill(a,j,NDIS_STATUS_INVALID_DATA); ++examined; continue; }
+        }
+        ULONG job=a->JobFill;
+        NET_JOB *j=&a->Jobs[job];
+        PNET_BUFFER b=j->Next;
+        ULONG len=NET_BUFFER_DATA_LENGTH(b);
+        ++examined;
+        if(len<14||len>MTS_NET_MAX_FRAME) { FinishFill(a,j,NDIS_STATUS_INVALID_LENGTH); continue; }
+        MTS_NET_FRAME *f=&a->Tx->Frame[count];
+        PUCHAR data=NdisGetDataBuffer(b,len,f->Data,1,0);
+        if(!data) { FinishFill(a,j,NDIS_STATUS_RESOURCES); continue; }
+        if(data!=f->Data) RtlCopyMemory(f->Data,data,len);
+        if(RtlCompareMemory(f->Data+6,a->Mac,6)!=6||
+           (f->Data[12]==0x81&&f->Data[13]==0)||
+           (f->Data[12]==0x88&&f->Data[13]==0xa8)) {
+            FinishFill(a,j,NDIS_STATUS_INVALID_DATA); continue;
+        }
+        f->Length=len;
+        NET_TRACK *t=&a->Track[a->TrackHead];
+        t->Job=job; t->Length=len; t->Class=Classify(f->Data);
+        a->TrackHead=(a->TrackHead+1U)%MTS_NET_TX_LIMIT;
+        ++a->TrackCount; ++j->Outstanding; ++count;
+        j->Next=NET_BUFFER_NEXT_NB(b);
+        if(!j->Next) FinishFill(a,j,NDIS_STATUS_SUCCESS);
+    }
+    return count;
+}
+static BOOLEAN RetireBatch(NET_ADAPTER *a,ULONG completed)
+{
+    ULONG n=completed-a->DoneSeq;
+    if(n>a->TrackCount) return FALSE;
+    NdisAcquireSpinLock(&a->Lock);
+    for(ULONG k=0;k<n;++k) {
+        NET_TRACK *t=&a->Track[a->TrackTail];
+        if(t->Job>=NET_QUEUE||t->Class>=3U||!a->Jobs[t->Job].Nbl||
+           !a->Jobs[t->Job].Outstanding) { NdisReleaseSpinLock(&a->Lock); return FALSE; }
+        --a->Jobs[t->Job].Outstanding;
+        ++a->TxOk; a->TxBytes+=t->Length;
+        ++a->TxClass[t->Class]; a->TxClassBytes[t->Class]+=t->Length;
+        a->TrackTail=(a->TrackTail+1U)%MTS_NET_TX_LIMIT; --a->TrackCount;
+        ++a->DoneSeq;
+    }
+    NdisReleaseSpinLock(&a->Lock);
+    return TRUE;
+}
+static NTSTATUS Exchange(NET_ADAPTER *a,ULONG count)
+{
+    ULONG_PTR actual=0;
+    a->Tx->Version=MTS_NET_VERSION; a->Tx->Count=count;
+    NTSTATUS s=CallOwner(a,IOCTL_MTS_NET_EXCHANGE,a->Tx,MTS_NET_IN_BYTES(count),
+                         a->Rx,sizeof(*a->Rx),&actual);
+    if(!NT_SUCCESS(s)) return s;
+    if(actual<MTS_NET_OUT_BYTES(0)||a->Rx->Info.Version!=MTS_NET_VERSION||
+       a->Rx->RxCount>MTS_NET_BATCH||a->Rx->Examined>MTS_NET_BATCH||
+       a->Rx->RxCount>a->Rx->Examined||a->Rx->Accepted>count||
+       actual!=MTS_NET_OUT_BYTES(a->Rx->RxCount)||
+       RtlCompareMemory(a->Rx->Info.Mac,a->Mac,6)!=6)
+        return STATUS_DEVICE_DATA_ERROR;
+    return STATUS_SUCCESS;
 }
 static VOID Worker(PVOID ctx)
 {
     NET_ADAPTER *a=ctx;
+    ULONG emptyRun=0,hotPolls=0;
     for(;;) {
         if(!Running(a)) {
-            PNET_BUFFER_LIST n;
-            while((n=Pop(a))!=NULL) Complete(a,n,NDIS_STATUS_PAUSED,0);
+            AbortJobs(a,NDIS_STATUS_PAUSED);
+            emptyRun=hotPolls=0;
             KeSetEvent(&a->Idle,IO_NO_INCREMENT,FALSE);
             if(InterlockedCompareExchange(&a->Stopping,0,0)) break;
             KeWaitForSingleObject(&a->Wake,Executive,KernelMode,FALSE,NULL);
             continue;
         }
-        MTS_NET_INFO i;
-        BOOLEAN up=NT_SUCCESS(Info(a,&i)) && i.Link==0xb19U;
+        ULONG count=0, priorDone=a->DoneSeq;
+        BOOLEAN activity=FALSE;
+        if(a->Synced&&a->Connected) count=FillBatch(a);
+        if(!Running(a)) continue;
+        NTSTATUS s=Exchange(a,count);
+        BOOLEAN up=NT_SUCCESS(s)&&a->Rx->Info.Active&&!a->Rx->Info.Fault&&a->Rx->Info.Link==0xb19U;
+        if(!Running(a)) continue;
         Link(a,up);
-        if(up) RxPoll(a,32);
-        for(ULONG j=0;j<16&&Running(a);++j) {
-            PNET_BUFFER_LIST n=Pop(a);
-            if(!n) break;
-            NDIS_STATUS s=up?Transmit(a,n):NDIS_STATUS_MEDIA_DISCONNECTED;
-            if(s!=NDIS_STATUS_SUCCESS) {
-                NdisAcquireSpinLock(&a->Lock); ++a->TxErr; NdisReleaseSpinLock(&a->Lock);
+        if(up) {
+            MTS_NET_INFO *i=&a->Rx->Info;
+            if(!a->Synced) {
+                /* First start or front-end pause/halt: wait for any old
+                 * hardware-owned copies before accepting new sends. */
+                if(i->Submitted==i->Completed) {
+                    a->SentSeq=i->Submitted; a->DoneSeq=i->Completed; a->Synced=TRUE;
+                }
+            } else if(a->Rx->Accepted!=count||i->Submitted!=a->SentSeq+count||
+                       !RetireBatch(a,i->Completed)) {
+                /* Broken accounting, link race or a rejected batch.
+                 * Never report a speculative completion. Drop ownership
+                 * only of CPU-side NBLs and resync to a drained owner. */
+                AbortJobs(a,NDIS_STATUS_FAILURE);
+            } else {
+                a->SentSeq+=count;
+                FinishJobs(a);
             }
-            Complete(a,n,s,0);
-        }
-        LARGE_INTEGER d; d.QuadPart=-10000;
-        KeWaitForSingleObject(&a->Wake,Executive,KernelMode,FALSE,&d);
+            activity=count||a->Rx->Examined||a->DoneSeq!=priorDone;
+            RxBatch(a);
+        } else AbortJobs(a,NDIS_STATUS_MEDIA_DISCONNECTED);
+        /* Busy polling at PASSIVE only while traffic/retirement is making
+         * progress. No 1ms sleep between successful batches. Try a bounded
+         * number of empty polls before waiting; a quiet NIC does not
+         * monopolize a core. The thread remains preemptible. */
+        if(activity) { emptyRun=0; hotPolls=64U; continue; }
+        if(up && hotPolls) { --hotPolls; continue; }
+        if(up && a->TrackCount && ++emptyRun<32U) continue;
+        emptyRun=0;
+        LARGE_INTEGER delay; delay.QuadPart=up?-10000:-100000;
+        KeWaitForSingleObject(&a->Wake,Executive,KernelMode,FALSE,&delay);
     }
     PsTerminateSystemThread(STATUS_SUCCESS);
 }
@@ -263,7 +399,8 @@ static VOID Send(NDIS_HANDLE ctx,PNET_BUFFER_LIST list,NDIS_PORT_NUMBER port,ULO
         NDIS_STATUS s=NDIS_STATUS_SUCCESS;
         NdisAcquireSpinLock(&a->Lock);
         if(!Running(a)) s=NDIS_STATUS_PAUSED;
-        else if(a->Queued>=NET_QUEUE) s=NDIS_STATUS_RESOURCES;
+        else if(!a->Connected) s=NDIS_STATUS_MEDIA_DISCONNECTED;
+        else if(a->Queued>=NET_QUEUE) { ++a->TxQueueDrop; s=NDIS_STATUS_RESOURCES; }
         else {
             if(a->Tail) NET_BUFFER_LIST_NEXT_NBL(a->Tail)=n; else a->Head=n;
             a->Tail=n; ++a->Queued;
@@ -331,8 +468,12 @@ static VOID Cleanup(NET_ADAPTER *a)
         ZwWaitForSingleObject(a->Thread,FALSE,NULL);
         ZwClose(a->Thread);
     }
-    if(a->Nbl) NdisFreeNetBufferList(a->Nbl);
-    if(a->Mdl) NdisFreeMdl(a->Mdl);
+    for(ULONG j=0;j<MTS_NET_BATCH;++j) {
+        if(a->Nbl[j]) NdisFreeNetBufferList(a->Nbl[j]);
+        if(a->Mdl[j]) NdisFreeMdl(a->Mdl[j]);
+    }
+    if(a->Rx) NdisFreeMemory(a->Rx,0,0);
+    if(a->Tx) NdisFreeMemory(a->Tx,0,0);
     if(a->Pool) NdisFreeNetBufferListPool(a->Pool);
     if(a->File) ObDereferenceObject(a->File);
     NdisFreeSpinLock(&a->Lock);
@@ -418,7 +559,7 @@ static NDIS_STATUS Oid(NDIS_HANDLE ctx,PNDIS_OID_REQUEST r)
     case OID_GEN_TRANSMIT_BUFFER_SPACE: case OID_GEN_RECEIVE_BUFFER_SPACE: v=256*1536; break;
     case OID_GEN_VENDOR_ID: v=((ULONG)a->Mac[0]<<24)|((ULONG)a->Mac[1]<<16)|((ULONG)a->Mac[2]<<8); break;
     case OID_GEN_VENDOR_DESCRIPTION: src="PS4 Baikal native MTS Ethernet"; size=sizeof("PS4 Baikal native MTS Ethernet"); break;
-    case OID_GEN_VENDOR_DRIVER_VERSION: v=0x1000f; break;
+    case OID_GEN_VENDOR_DRIVER_VERSION: v=0x10010; break;
     case OID_GEN_DRIVER_VERSION: v=(NDIS_MINIPORT_MAJOR_VERSION<<8)|NDIS_MINIPORT_MINOR_VERSION; size=sizeof(USHORT); break;
     case OID_GEN_CURRENT_PACKET_FILTER: v=a->Filter; break;
     case OID_GEN_MAC_OPTIONS: v=NDIS_MAC_OPTION_COPY_LOOKAHEAD_DATA|NDIS_MAC_OPTION_TRANSFERS_NOT_PEND|NDIS_MAC_OPTION_NO_LOOPBACK; break;
@@ -461,7 +602,7 @@ static NDIS_STATUS Oid(NDIS_HANDLE ctx,PNDIS_OID_REQUEST r)
         stats.ifHCOutUcastPkts=a->TxClass[0]; stats.ifHCOutMulticastPkts=a->TxClass[1]; stats.ifHCOutBroadcastPkts=a->TxClass[2];
         stats.ifHCInUcastOctets=a->RxClassBytes[0]; stats.ifHCInMulticastOctets=a->RxClassBytes[1]; stats.ifHCInBroadcastOctets=a->RxClassBytes[2];
         stats.ifHCOutUcastOctets=a->TxClassBytes[0]; stats.ifHCOutMulticastOctets=a->TxClassBytes[1]; stats.ifHCOutBroadcastOctets=a->TxClassBytes[2];
-        stats.ifOutErrors=a->TxErr; stats.ifOutDiscards=a->TxErr;
+        stats.ifOutErrors=a->TxErr; stats.ifOutDiscards=a->TxErr+a->TxQueueDrop;
         src=&stats; size=sizeof(stats); break;
     default: result=NDIS_STATUS_NOT_SUPPORTED; goto done;
     }
@@ -496,7 +637,7 @@ static NDIS_STATUS Initialize(NDIS_HANDLE h,NDIS_HANDLE context,PNDIS_MINIPORT_I
     NET_ADAPTER *a=NdisAllocateMemoryWithTagPriority(h,sizeof(*a),NET_TAG,NormalPoolPriority);
     if(!a) { InterlockedExchange(&Instance,0); return NDIS_STATUS_RESOURCES; }
     RtlZeroMemory(a,sizeof(*a));
-    a->Handle=h; a->Paused=1; a->Lookahead=1500;
+    a->Handle=h; a->Paused=1; a->Lookahead=1500; a->JobFill=NO_JOB;
     NdisAllocateSpinLock(&a->Lock);
     KeInitializeEvent(&a->Wake,SynchronizationEvent,FALSE);
     KeInitializeEvent(&a->Idle,NotificationEvent,FALSE);
@@ -518,12 +659,19 @@ static NDIS_STATUS Initialize(NDIS_HANDLE h,NDIS_HANDLE context,PNDIS_MINIPORT_I
     s=NDIS_STATUS_RESOURCES;
     a->Pool=NdisAllocateNetBufferListPool(h,&pp);
     if(!a->Pool) goto fail;
-    a->Mdl=NdisAllocateMdl(h,a->RxCopy,sizeof(a->RxCopy));
-    if(!a->Mdl) goto fail;
-    a->Nbl=NdisAllocateNetBufferAndNetBufferList(a->Pool,0,0,a->Mdl,0,sizeof(a->RxCopy));
-    if(!a->Nbl) goto fail;
-    a->Nbl->SourceHandle=h;
-    NET_BUFFER_DATA_LENGTH(NET_BUFFER_LIST_FIRST_NB(a->Nbl))=0;
+    a->Tx=NdisAllocateMemoryWithTagPriority(h,sizeof(*a->Tx),NET_TAG,NormalPoolPriority);
+    a->Rx=NdisAllocateMemoryWithTagPriority(h,sizeof(*a->Rx),NET_TAG,NormalPoolPriority);
+    if(!a->Tx||!a->Rx) goto fail;
+    RtlZeroMemory(a->Tx,sizeof(*a->Tx)); RtlZeroMemory(a->Rx,sizeof(*a->Rx));
+    for(ULONG j=0;j<MTS_NET_BATCH;++j) {
+        UCHAR *p=a->Rx->Frame[j].Data;
+        a->Mdl[j]=NdisAllocateMdl(h,p,MTS_NET_MAX_FRAME);
+        if(!a->Mdl[j]) goto fail;
+        a->Nbl[j]=NdisAllocateNetBufferAndNetBufferList(a->Pool,0,0,a->Mdl[j],0,MTS_NET_MAX_FRAME);
+        if(!a->Nbl[j]) goto fail;
+        a->Nbl[j]->SourceHandle=h;
+        NET_BUFFER_DATA_LENGTH(NET_BUFFER_LIST_FIRST_NB(a->Nbl[j]))=0;
+    }
     NDIS_MINIPORT_ADAPTER_GENERAL_ATTRIBUTES gen={0};
     gen.Header.Type=NDIS_OBJECT_TYPE_MINIPORT_ADAPTER_GENERAL_ATTRIBUTES;
     gen.Header.Revision=NDIS_MINIPORT_ADAPTER_GENERAL_ATTRIBUTES_REVISION_2;
@@ -585,3 +733,4 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT driver,PUNICODE_STRING path)
     return NdisMRegisterMiniportDriver(driver,path,NULL,&c,&DriverHandle)==NDIS_STATUS_SUCCESS?
         STATUS_SUCCESS:STATUS_UNSUCCESSFUL;
 }
+
