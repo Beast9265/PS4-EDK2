@@ -35,7 +35,7 @@ typedef struct { ULONG Count; CM_PARTIAL_RESOURCE_DESCRIPTOR PartialDescriptors[
 #define NDIS_ERROR_CODE_RESOURCE_CONFLICT 10
 #define NDIS_ERROR_CODE_UNSUPPORTED_CONFIGURATION 11
 static ULONG regs[1024], pci[64];
-static unsigned reads, maps, unmaps, fail_off, map_mode, stage_count[10], lastissues, lastBarHigh, lastBarValid;
+static unsigned reads, maps, unmaps, fail_off, map_mode, stage_count[14], lastissues, lastBarHigh, lastBarValid;
 static ULONGLONG expectedPa;
 static ULONG NdisMGetBusData(NDIS_HANDLE h, unsigned space, unsigned off, void *out, unsigned len) {
     (void)h; (void)space; assert(len==4);
@@ -58,8 +58,8 @@ static void NdisWriteErrorLogEntry(NDIS_HANDLE h, int err, ULONG n, ...) {
     (void)h; (void)err; va_list v; va_start(v,n);
     /* Marker has type unsigned long in the host test, Windows ULONG on target. */
     assert(va_arg(v,unsigned long)==0x4d545330UL); ULONG stage=va_arg(v,ULONG);
-    assert(stage>=1 && stage<=9); ++stage_count[stage];
-    const unsigned expected[]={0,3,3,8,4,7,8,7,5,7}; assert(n==expected[stage]);
+    assert(stage>=1 && stage<=13); ++stage_count[stage];
+    const unsigned expected[]={0,3,3,8,4,7,8,7,5,7,0,0,0,9}; assert(n==expected[stage]);
     for (ULONG i=2;i<n;i++) {
         ULONG x=va_arg(v,ULONG);
         if(stage==8 && i==4) lastissues=x;
@@ -82,8 +82,8 @@ static void setup(void) {
     regs[0x14/4]=0x0201; regs[0x18/4]=0x02030405; regs[0x54/4]=0x1018;
 }
 int main(void) {
-    setup(); assert(MtsProbe(NULL,&r)==3 && maps==1 && unmaps==1 && reads==14 && lastissues==0);
-    assert(stage_count[3]==1 && stage_count[6]==1 && stage_count[7]==1 && stage_count[8]==1);
+    setup(); assert(MtsProbe(NULL,&r)==3 && maps==1 && unmaps==1 && reads==21 && lastissues==0);
+    assert(stage_count[3]==1 && stage_count[6]==1 && stage_count[7]==1 && stage_count[8]==1 && stage_count[13]==1);
     setup(); regs[0x34/4]=1; assert(MtsProbe(NULL,&r)==3 && lastissues==2);
     setup(); regs[4/4]=~0U; assert(MtsProbe(NULL,&r)==3 && (lastissues&5)==5);
     setup(); regs[0x14/4]=0x0101; assert(MtsProbe(NULL,&r)==3 && (lastissues&16));
@@ -96,7 +96,7 @@ int main(void) {
     setup(); map_mode=1; assert(MtsProbe(NULL,&r)==1 && reads==0 && unmaps==0 && stage_count[2]==1);
     setup(); map_mode=2; assert(MtsProbe(NULL,&r)==2 && reads==0 && unmaps==0 && stage_count[2]==1);
     /* Actual CUH-2002B report: memory BAR type 64-bit, upper zero. */
-    setup(); pci[4]=0xc2000004U; assert(MtsProbe(NULL,&r)==3 && maps==1 && reads==14 && lastBarValid==1 && lastBarHigh==0 && stage_count[9]==1);
+    setup(); pci[4]=0xc2000004U; assert(MtsProbe(NULL,&r)==3 && maps==1 && reads==21 && lastBarValid==1 && lastBarHigh==0 && stage_count[9]==1);
     setup(); pci[4]=0xc2000004U; fail_off=0x14; assert(MtsProbe(NULL,&r)==1 && maps==0 && lastBarValid==0 && stage_count[1]==1);
     setup(); pci[4]=0xc2000004U; pci[5]=1; expectedPa=0x1c2000000ULL; r.PartialDescriptors[0].u.Memory.Start.QuadPart=expectedPa;
     assert(MtsProbe(NULL,&r)==3 && maps==1 && unmaps==1 && lastBarHigh==1 && lastBarValid==1);
