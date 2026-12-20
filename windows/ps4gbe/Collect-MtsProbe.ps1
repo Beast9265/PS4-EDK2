@@ -1,4 +1,4 @@
-# Read-only Windows PnP/NDIS diagnostics for Baikal MTS M0-M3a.
+# Read-only Windows PnP/NDIS diagnostics for Baikal MTS M0-M4a.
 [CmdletBinding()]
 param(
     [ValidateRange(1,168)][int]$Hours = 24,
@@ -41,6 +41,8 @@ $Fields = @{
     28 = @('QueryStatus','InterfaceCount','Version','VendorDevice','GateValue','Generation','Flags')
     29 = @('Reason','TXSubmitted','TXRetired','RXAccepted','RXDropped','FullRingRefused','Reverified')
     30 = @('Reason','TX34','RX38','MaskBefore','MaskAfter','TXPointerStable','RXPointerStable')
+    31 = @('Reason','TXOriginal','RXOriginal','TXRebased','RXRebased','TXRestored','RXRestored')
+    32 = @('Phase','Reason','PCIeOffset','Samples','PendingSamples','FirstControlStatus','LastControlStatus')
 }
 function Read-HexLE32([string]$Hex, [int]$At) {
     [Convert]::ToUInt32(($Hex.Substring($At+6,2) + $Hex.Substring($At+4,2) +
@@ -52,7 +54,7 @@ function Get-MtsRecord([string]$Hex) {
     for ($i=0; $i+16 -le $Hex.Length; $i+=2) {
         if ($Hex.Substring($i,8) -ine '3053544D') { continue }
         $stage = Read-HexLE32 $Hex ($i+8)
-        if ($stage -lt 1 -or $stage -gt 30) { continue }
+        if ($stage -lt 1 -or $stage -gt 32) { continue }
         $stage = [int]$stage
         $names = $Fields[$stage]
         if ($i+16+8*$names.Count -gt $Hex.Length) { continue }
@@ -172,6 +174,12 @@ function Format-MtsRecord($Record) {
     if ($Record.Stage -eq 30) {
         '  Idle stop probe: reason={0}, TX pointer stable={1}, RX pointer stable={2}; not proof of DMA drain.' -f $Record.Values.Reason,$Record.Values.TXPointerStable,$Record.Values.RXPointerStable
     }
+    if ($Record.Stage -eq 31) {
+        '  Inherited-ring rebase: reason={0}, TX restored={1}, RX restored={2}; no new DMA address published.' -f $Record.Values.Reason,$Record.Values.TXRestored,$Record.Values.RXRestored
+    }
+    if ($Record.Stage -eq 32) {
+        '  PCIe idle pending samples: phase={0}, reason={1}, samples={2}, pending={3}; not proof of active DMA drain.' -f $Record.Values.Phase,$Record.Values.Reason,$Record.Values.Samples,$Record.Values.PendingSamples
+    }
     if ($Record.Stage -eq 8) {
         $issues = $Record.Values.BaselineIssues
         if ($issues -eq 0) { '  Matches the Linux MAC/ring-control comparison, NOT proof of safe DMA or glue ownership.' }
@@ -188,7 +196,7 @@ if ($SelfTest) {
     $r = @(Get-MtsRecord '3053544D08000000010200000504030210000000')
     if ($r.Count -ne 1 -or $r[0].Values.BaselineIssues -ne 16) { throw 'stage 8 decode failed' }
     if (@(Get-MtsRecord '3053544D03000000').Count -ne 0) { throw 'truncated record accepted' }
-    if (@(Get-MtsRecord '3053544D1F00000000000000').Count -ne 0) { throw 'unknown stage accepted' }
+    if (@(Get-MtsRecord '3053544D2100000000000000').Count -ne 0) { throw 'unknown stage accepted' }
     $r = @(Get-MtsRecord '3053544D09000000040000C200000000000000C20000000001000000')
     if ($r.Count -ne 1 -or $r[0].Stage -ne 9 -or $r[0].Values.BAR0Low -ne 3254779908 -or $r[0].Values.DecodeValid -ne 1) { throw 'stage 9 decode failed' }
     $r = @(Get-MtsRecord '3053544D0B00000000000000000000000300000003000000500491C80000000000000000')
@@ -236,7 +244,11 @@ if ($SelfTest) {
     if (((Format-MtsRecord $r[0]) -join ' ') -notmatch 'TX submitted=257, retired=257, RX accepted=128, dropped=128') { throw 'stage 29 decode failed' }
     $r = @(Get-MtsRecord '3053544d1e00000000000000000000000000000018100000181000000100000001000000')
     if ($r.Count -ne 1 -or $r[0].Values.MaskAfter -ne 0x1018 -or $r[0].Values.RXPointerStable -ne 1) { throw 'stage 30 decode failed' }
-    'MTS collector decode tests: 27 passed'
+    $r = @(Get-MtsRecord '3053544d1f00000000000000a00f00105041001000000010004000100100000001000000')
+    if ($r.Count -ne 1 -or $r[0].Values.TXOriginal -ne 0x10000fa0 -or $r[0].Values.RXRestored -ne 1) { throw 'stage 31 decode failed' }
+    $r = @(Get-MtsRecord '3053544d20000000020000000000000080000000080000000000000010090b0010090b00')
+    if (((Format-MtsRecord $r[0]) -join ' ') -notmatch 'phase=2, reason=0, samples=8, pending=0') { throw 'stage 32 decode failed' }
+    'MTS collector decode tests: 29 passed'
     return
 }
 & {
@@ -256,13 +268,47 @@ if ($SelfTest) {
                 'DEVPKEY_Device_LocationInfo','DEVPKEY_Device_LocationPaths',
                 'DEVPKEY_Device_Service','DEVPKEY_Device_ProblemCode',
                 'DEVPKEY_Device_ProblemStatus','DEVPKEY_Device_DriverInfPath',
-                'DEVPKEY_Device_DriverVersion','DEVPKEY_Device_DevNodeStatus'
+                'DEVPKEY_Device_DriverVersion','DEVPKEY_Device_DevNodeStatus',
+                'DEVPKEY_Device_DmaRemappingPolicy'
             ) -ErrorAction SilentlyContinue | Format-List KeyName,Data | Out-String
             # PnPUtil only queries OS-owned resources and the installed stack.
             & pnputil.exe /enum-devices /instanceid $d.InstanceId /resources /services /stack |
                 Out-String -Width 240
         }
     } catch { 'PnP query failed: ' + $_.Exception.Message }
+    ''
+    '--- DMA containment inventory (read-only) ---'
+    try {
+        Get-CimInstance -Namespace 'root\Microsoft\Windows\DeviceGuard' -ClassName Win32_DeviceGuard -ErrorAction Stop |
+            Select-Object AvailableSecurityProperties,VirtualizationBasedSecurityStatus,SecurityServicesRunning |
+            Format-List | Out-String
+    } catch { 'DeviceGuard query unavailable: ' + $_.Exception.Message }
+    try {
+        if (-not ('MtsFirmwareInventory' -as [type])) {
+            Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class MtsFirmwareInventory {
+    [DllImport("kernel32.dll", SetLastError=true)]
+    public static extern uint EnumSystemFirmwareTables(uint provider, IntPtr buffer, uint size);
+}
+'@
+        }
+        $provider = [uint32]0x41435049 # ACPI provider signature
+        $size = [MtsFirmwareInventory]::EnumSystemFirmwareTables($provider,[IntPtr]::Zero,0)
+        if ($size -lt 4 -or $size -gt 65536 -or ($size % 4)) { throw "Unexpected ACPI enumeration size $size" }
+        $ptr = [Runtime.InteropServices.Marshal]::AllocHGlobal([int]$size)
+        try {
+            $got = [MtsFirmwareInventory]::EnumSystemFirmwareTables($provider,$ptr,$size)
+            if ($got -lt 4 -or $got -gt $size -or ($got % 4)) { throw "Unexpected ACPI enumeration result $got" }
+            $bytes = New-Object byte[] ([int]$got)
+            [Runtime.InteropServices.Marshal]::Copy($ptr,$bytes,0,[int]$got)
+            $tables = @(for ($i=0; $i -lt $got; $i+=4) { [Text.Encoding]::ASCII.GetString($bytes,$i,4) })
+            'ACPI table signatures: ' + ($tables -join ', ')
+            'AMD IVRS listed: ' + ($tables -contains 'IVRS')
+            'An IVRS table or remapping capability alone does not prove per-device DMA isolation.'
+        } finally { [Runtime.InteropServices.Marshal]::FreeHGlobal($ptr) }
+    } catch { 'ACPI table inventory unavailable: ' + $_.Exception.Message }
     ''
     '--- NDIS diagnostic events ---'
     $found = 0
@@ -287,6 +333,6 @@ if ($SelfTest) {
     } catch { 'Event query failed: ' + $_.Exception.Message }
     if ($found -eq 0) { 'No MTS marker found. Check that the intended INF version installed and the driver actually attempted to start.' }
     ''
-    'Note: this collector itself only reads PnP and System event data. A separately installed glue diagnostic driver performs the bounded gate read during PnP start.'
+    'Note: this collector itself only reads firmware table signatures, PnP, DeviceGuard and System event data. A separately installed glue diagnostic driver performs the bounded gate read during PnP start.'
 } | Out-String -Width 240 | Tee-Object -FilePath $OutFile
 "Saved $OutFile"
