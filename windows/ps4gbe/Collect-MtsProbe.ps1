@@ -2,10 +2,14 @@
 [CmdletBinding()]
 param(
     [ValidateRange(1,168)][int]$Hours = 24,
-    [string]$OutFile = (Join-Path $PSScriptRoot 'mts-probe.txt'),
+    [string]$OutFile,
     [switch]$SelfTest
 )
 $ErrorActionPreference = 'Stop'
+# Windows PowerShell 5.1 can leave PSScriptRoot empty in a param initializer.
+if (-not $OutFile) {
+    $OutFile = Join-Path (Split-Path -Parent $MyInvocation.MyCommand.Path) 'mts-probe.txt'
+}
 $Fields = @{
     1 = @('BAR0')
     2 = @('MapStatus')
@@ -15,6 +19,7 @@ $Fields = @{
     6 = @('TXCurrent3C','RXCurrent40','TXBase44','RXBase48','IRQ50','Clock7C')
     7 = @('ReadValidMask','BAR0','PCICommandStatus','PCIClassRevision','ResourceCount')
     8 = @('MAC14','MAC18','BaselineIssues')
+    9 = @('BAR0Low','BAR0High','DecodedLow','DecodedHigh','DecodeValid')
 }
 function Read-HexLE32([string]$Hex, [int]$At) {
     [Convert]::ToUInt32(($Hex.Substring($At+6,2) + $Hex.Substring($At+4,2) +
@@ -26,7 +31,7 @@ function Get-MtsRecord([string]$Hex) {
     for ($i=0; $i+16 -le $Hex.Length; $i+=2) {
         if ($Hex.Substring($i,8) -ine '3053544D') { continue }
         $stage = Read-HexLE32 $Hex ($i+8)
-        if ($stage -lt 1 -or $stage -gt 8) { continue }
+        if ($stage -lt 1 -or $stage -gt 9) { continue }
         $stage = [int]$stage
         $names = $Fields[$stage]
         if ($i+16+8*$names.Count -gt $Hex.Length) { continue }
@@ -66,8 +71,10 @@ if ($SelfTest) {
     $r = @(Get-MtsRecord '3053544D08000000010200000504030210000000')
     if ($r.Count -ne 1 -or $r[0].Values.BaselineIssues -ne 16) { throw 'stage 8 decode failed' }
     if (@(Get-MtsRecord '3053544D03000000').Count -ne 0) { throw 'truncated record accepted' }
-    if (@(Get-MtsRecord '3053544D0900000000000000').Count -ne 0) { throw 'unknown stage accepted' }
-    'MTS collector decode tests: 4 passed'
+    if (@(Get-MtsRecord '3053544D0A00000000000000').Count -ne 0) { throw 'unknown stage accepted' }
+    $r = @(Get-MtsRecord '3053544D09000000040000C200000000000000C20000000001000000')
+    if ($r.Count -ne 1 -or $r[0].Stage -ne 9 -or $r[0].Values.BAR0Low -ne 3254779908 -or $r[0].Values.DecodeValid -ne 1) { throw 'stage 9 decode failed' }
+    'MTS collector decode tests: 5 passed'
     return
 }
 & {
@@ -89,6 +96,9 @@ if ($SelfTest) {
                 'DEVPKEY_Device_ProblemStatus','DEVPKEY_Device_DriverInfPath',
                 'DEVPKEY_Device_DriverVersion','DEVPKEY_Device_DevNodeStatus'
             ) -ErrorAction SilentlyContinue | Format-List KeyName,Data | Out-String
+            # PnPUtil only queries OS-owned resources and the installed stack.
+            & pnputil.exe /enum-devices /instanceid $d.InstanceId /resources /services /stack |
+                Out-String -Width 240
         }
     } catch { 'PnP query failed: ' + $_.Exception.Message }
     ''
