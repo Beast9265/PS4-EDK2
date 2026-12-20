@@ -3369,7 +3369,7 @@ static int MtsReadConfigDword(NDIS_HANDLE h, ULONG off, ULONG *v)
         *v != 0xffffffffU;
 }
 
-static void MtsPciCapabilities(NDIS_HANDLE h, ULONG pciCommand)
+static ULONG MtsPciCapabilities(NDIS_HANDLE h, ULONG pciCommand)
 {
     ULONG reason = MtsCapsReadFailed, count = 0, off, data, id;
     ULONG pcie = 0, pcieHeader = 0, devCaps = 0xffffffffU, devCtrlStatus = 0xffffffffU;
@@ -3430,6 +3430,7 @@ done:
     NdisWriteErrorLogEntry(h, NDIS_ERROR_CODE_UNSUPPORTED_CONFIGURATION, 9,
         MTS_DIAG_MARKER, (ULONG)22, reason, count, pcie, pcieHeader,
         devCaps, devCtrlStatus, irqFlags);
+    return reason == MtsCapsOk ? pcie : 0;
 }
 
 /* Qualify Linux MTS2's stop acknowledgement on the already-idle
@@ -3484,6 +3485,115 @@ static ULONG MtsIdleStopProbe(NDIS_HANDLE h, PUCHAR mapped, ULONG txBase, ULONG 
 done:
     NdisWriteErrorLogEntry(h, NDIS_ERROR_CODE_UNSUPPORTED_CONFIGURATION, 9,
         MTS_DIAG_MARKER, (ULONG)30, reason, tx, rx, before, mask, txStable, rxStable);
+    return reason;
+}
+
+/* Read the standard PCIe Transaction Pending bit after validating the
+ * standard capability list. Clear samples during idle are useful evidence,
+ * NOT an assertion that a later active DMA generation can safely be freed. */
+static ULONG MtsPcieQuietProbe(NDIS_HANDLE h, ULONG pcie, ULONG phase)
+{
+    ULONG reason = 1, count = 0, pending = 0, first = 0xffffffffU, last = 0xffffffffU, header;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || pcie < 0x40U || pcie > 0xf4U || (pcie & 3U))
+        goto done;
+    if (!MtsReadConfigDword(h, pcie, &header) || (header & 0xffU) != 0x10U)
+        goto done;
+    reason = 2;
+    for (ULONG i = 0; i < 8; ++i) {
+        if (!MtsReadConfigDword(h, pcie + 8U, &last)) goto done;
+        if (!count) first = last;
+        ++count;
+        if (last & 0x00200000U) ++pending;
+        if (i != 7) NdisMSleep(1000);
+    }
+    reason = pending ? 3U : 0U;
+done:
+    NdisWriteErrorLogEntry(h, NDIS_ERROR_CODE_UNSUPPORTED_CONFIGURATION, 9,
+        MTS_DIAG_MARKER, (ULONG)32, phase, reason, pcie, count, pending, first, last);
+    return reason;
+}
+
+static int MtsIdleRingStable(PUCHAR mapped, ULONG mask)
+{
+    return MtsRead32(mapped, MtsTxControl) == 0 &&
+        MtsRead32(mapped, MtsRxControl) == 0 &&
+        MtsRead32(mapped, MtsIrqMask) == mask &&
+        MtsRead32(mapped, MtsTxBase) == 0x10000000U &&
+        MtsRead32(mapped, MtsRxBase) == 0x10004000U;
+}
+
+/* M4a: rehearse the Linux MTS2 base/current register sequence using
+ * ONLY the already-inherited addresses, with both engines stopped.
+ * The 256-entry active descriptor interval is narrower than the
+ * 16 KiB ring alignment. Never inspect inherited memory, publish a
+ * new DMA address, set START/RESUME, or acknowledge interrupts.
+ * Restore the inherited cursors/mask before success. */
+static ULONG MtsIdleRingProbe(NDIS_HANDLE h, PUCHAR mapped)
+{
+    const ULONG txBase = 0x10000000U, rxBase = 0x10004000U;
+    ULONG reason = 1, txOld = 0xffffffffU, rxOld = 0xffffffffU;
+    ULONG txAt = 0xffffffffU, rxAt = 0xffffffffU, txRestored = 0, rxRestored = 0;
+    const ULONG span = MTS_DMA_SLOTS * (ULONG)sizeof(MTS_DESCRIPTOR);
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL || !MtsIdleRingStable(mapped, 0x1018U))
+        goto done;
+    txOld = MtsRead32(mapped, MtsTxCurrent);
+    rxOld = MtsRead32(mapped, MtsRxCurrent);
+    if ((txOld & 15U) || txOld < txBase || txOld >= txBase + span ||
+        (rxOld & 15U) || rxOld < rxBase || rxOld >= rxBase + span)
+        goto done;
+
+    reason = 2;
+    WRITE_REGISTER_ULONG((volatile ULONG *)(mapped + MtsIrqMask), 0x007ffffaU);
+    if (!MtsIdleRingStable(mapped, 0x007ffffaU)) goto done;
+    reason = 3;
+    WRITE_REGISTER_ULONG((volatile ULONG *)(mapped + MtsTxBase), txBase);
+    if (!MtsIdleRingStable(mapped, 0x007ffffaU)) goto done;
+    WRITE_REGISTER_ULONG((volatile ULONG *)(mapped + MtsTxCurrent), txBase);
+    txAt = MtsRead32(mapped, MtsTxCurrent);
+    if (txAt != txBase || !MtsIdleRingStable(mapped, 0x007ffffaU)) goto restore;
+    reason = 4;
+    WRITE_REGISTER_ULONG((volatile ULONG *)(mapped + MtsRxBase), rxBase);
+    if (!MtsIdleRingStable(mapped, 0x007ffffaU)) goto done;
+    WRITE_REGISTER_ULONG((volatile ULONG *)(mapped + MtsRxCurrent), rxBase);
+    rxAt = MtsRead32(mapped, MtsRxCurrent);
+    if (rxAt != rxBase || !MtsIdleRingStable(mapped, 0x007ffffaU)) goto restore;
+    reason = 5;
+    for (ULONG i = 0; i < 8; ++i) {
+        if (!MtsIdleRingStable(mapped, 0x007ffffaU) ||
+            MtsRead32(mapped, MtsTxCurrent) != txBase ||
+            MtsRead32(mapped, MtsRxCurrent) != rxBase) goto restore;
+        if (i != 7) NdisMSleep(1000);
+    }
+    reason = 0;
+
+restore:
+    /* Never write again if the engine, mask or base state changed. */
+    if (!MtsIdleRingStable(mapped, 0x007ffffaU)) {
+        if (!reason) reason = 6;
+        goto done;
+    }
+    WRITE_REGISTER_ULONG((volatile ULONG *)(mapped + MtsTxCurrent), txOld);
+    txRestored = MtsRead32(mapped, MtsTxCurrent) == txOld;
+    if (!MtsIdleRingStable(mapped, 0x007ffffaU)) {
+        if (!reason) reason = 6;
+        goto done;
+    }
+    WRITE_REGISTER_ULONG((volatile ULONG *)(mapped + MtsRxCurrent), rxOld);
+    rxRestored = MtsRead32(mapped, MtsRxCurrent) == rxOld;
+    if (!txRestored || !rxRestored || !MtsIdleRingStable(mapped, 0x007ffffaU) ||
+        MtsRead32(mapped, MtsTxCurrent) != txOld) {
+        if (!reason) reason = 6;
+        goto done;
+    }
+    WRITE_REGISTER_ULONG((volatile ULONG *)(mapped + MtsIrqMask), 0x1018U);
+    if (!MtsIdleRingStable(mapped, 0x1018U) ||
+        MtsRead32(mapped, MtsTxCurrent) != txOld ||
+        MtsRead32(mapped, MtsRxCurrent) != rxOld) {
+        if (!reason) reason = 7;
+    }
+done:
+    NdisWriteErrorLogEntry(h, NDIS_ERROR_CODE_UNSUPPORTED_CONFIGURATION, 9,
+        MTS_DIAG_MARKER, (ULONG)31, reason, txOld, rxOld, txAt, rxAt, txRestored, rxRestored);
     return reason;
 }
 
@@ -3626,11 +3736,15 @@ static NDIS_STATUS MtsProbeEx(NDIS_HANDLE h, PNDIS_RESOURCE_LIST res,
     ULONG phyResult = MtsPhyProbe(h, (PUCHAR)mapped, &s, barAddress, pciCommand, pciClass, clock, smi);
     ULONG dmaResult = MtsDmaPrecondition;
     if (phyResult == MtsPhyOk) {
-        MtsPciCapabilities(h, pciCommand);
+        ULONG pcie = MtsPciCapabilities(h, pciCommand);
         dmaResult = MtsDmaProbe(h, (PUCHAR)mapped, phyResult, txBase, rxBase, mac ? held : NULL);
-        if (dmaResult == MtsDmaOk && testStop && held && mac &&
-            MtsIdleStopProbe(h, (PUCHAR)mapped, txBase, rxBase))
-            dmaResult = MtsDmaStateChanged;
+        if (dmaResult == MtsDmaOk && testStop && held && mac) {
+            if (MtsIdleStopProbe(h, (PUCHAR)mapped, txBase, rxBase) ||
+                MtsPcieQuietProbe(h, pcie, 1) ||
+                MtsIdleRingProbe(h, (PUCHAR)mapped) ||
+                MtsPcieQuietProbe(h, pcie, 2))
+                dmaResult = MtsDmaStateChanged;
+        }
     }
     NdisMUnmapIoSpace(h, mapped, match->u.Memory.Length);
 
