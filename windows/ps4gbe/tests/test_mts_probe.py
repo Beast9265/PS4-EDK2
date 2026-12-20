@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host tests of actual MTS observations and allowlisted PHY read commands."""
+"""Host tests of actual MTS observations and allowlisted PHY reads and one qualified restore."""
 import os
 from pathlib import Path
 import subprocess
@@ -35,10 +35,11 @@ typedef struct { ULONG Count; CM_PARTIAL_RESOURCE_DESCRIPTOR PartialDescriptors[
 #define NDIS_ERROR_CODE_RESOURCE_CONFLICT 10
 #define NDIS_ERROR_CODE_UNSUPPORTED_CONFIGURATION 11
 static ULONG regs[1024], pci[64];
-static unsigned reads, maps, unmaps, fail_off, map_mode, stage_count[16], lastissues, lastBarHigh, lastBarValid;
-static ULONG phy_log[2][7];
-static ULONG phy_values[8], smi_expected[]={0x4200,0x4300,0x5f00,0x4000,0x01471e20,0x1ee0,0x4100,0x4100};
+static unsigned reads, maps, unmaps, fail_off, map_mode, stage_count[18], lastissues, lastBarHigh, lastBarValid;
+static ULONG phy_log[4][7];
+static ULONG phy_values[14], smi_expected[]={0x4200,0x4300,0x5f00,0x4000,0x01471e20,0x1ee0,0x4100,0x4100,0x01471e20,0x1e60,0x01471e20,0x1ee0,0x4100,0x4100};
 static unsigned smi_writes, smi_calls, smi_mode, smi_reads, sleeps, test_irql;
+static unsigned data_writes, link_waits, link_delay, post_index, fail_write;
 #define PASSIVE_LEVEL 0
 static unsigned KeGetCurrentIrql(void) { return test_irql; }
 static ULONGLONG expectedPa;
@@ -72,24 +73,36 @@ static void WRITE_REGISTER_ULONG(volatile ULONG *p, ULONG value) {
         regs[0]=smi_mode==1 ? 0x8000 : 0; smi_reads=0;
         return;
     }
-    assert((smi_writes&1)==0 && smi_calls<8 && value==smi_expected[smi_calls]);
+    post_index=smi_calls;
+    if (phy_values[5]==0 && smi_calls>=8) post_index+=2;
+    assert((smi_writes&1)==0 && post_index<14 && value==smi_expected[post_index]);
     ++smi_calls; smi_reads=0;
+    if (value==0x1e60) {
+        assert(phy_values[5]==0x10 && data_writes==0);
+        ++data_writes;
+        if (fail_write) { regs[0]=0x4000; return; }
+    }
     if (smi_mode==2 || smi_mode==5) regs[0]=0x4000;
     else if (smi_mode==3) regs[0]=0xc000;
     else if (smi_mode==4) regs[0]=~0U;
-    else regs[0]=(phy_values[smi_calls-1]<<16)|0x8000;
+    else regs[0]=(phy_values[post_index]<<16)|0x8000;
 }
 static void NdisMSleep(ULONG us) {
-    assert(us==1000 && test_irql==PASSIVE_LEVEL);
-    ++sleeps;
-    if(smi_mode==5) regs[0]=(phy_values[smi_calls-1]<<16)|0x8000;
+    assert(test_irql==PASSIVE_LEVEL);
+    if (us==50000) {
+        ++link_waits;
+        if (link_waits==link_delay) regs[4/4]|=1;
+        return;
+    }
+    assert(us==1000); ++sleeps;
+    if(smi_mode==5) regs[0]=(phy_values[post_index]<<16)|0x8000;
 }
 static void NdisWriteErrorLogEntry(NDIS_HANDLE h, int err, ULONG n, ...) {
     (void)h; (void)err; va_list v; va_start(v,n);
     /* Marker has type unsigned long in the host test, Windows ULONG on target. */
     assert(va_arg(v,unsigned long)==0x4d545330UL); ULONG stage=va_arg(v,ULONG);
-    assert(stage>=1 && stage<=15); ++stage_count[stage];
-    const unsigned expected[]={0,3,3,8,4,7,8,7,5,7,0,0,0,9,9,9}; assert(n==expected[stage]);
+    assert(stage>=1 && stage<=17); ++stage_count[stage];
+    const unsigned expected[]={0,3,3,8,4,7,8,7,5,7,0,0,0,9,9,9,9,9}; assert(n==expected[stage]);
     for (ULONG i=2;i<n;i++) {
         ULONG x=va_arg(v,ULONG);
         if(stage==8 && i==4) lastissues=x;
@@ -105,6 +118,7 @@ static void setup(void) {
     memset(pci,0,sizeof pci); memset(regs,0,sizeof regs); memset(stage_count,0,sizeof stage_count);
     maps=unmaps=reads=map_mode=lastissues=lastBarHigh=lastBarValid=0; fail_off=~0U;
     smi_writes=smi_calls=smi_mode=smi_reads=sleeps=test_irql=0;
+    data_writes=link_waits=post_index=fail_write=0; link_delay=1;
     memset(phy_log,0,sizeof phy_log);
     expectedPa=0xc2000000ULL;
     pci[0x10/4]=0xc2000000U; pci[4/4]=0x0546; pci[8/4]=0x02000000;
@@ -117,7 +131,7 @@ static void setup(void) {
 static void phy_setup(void) {
     setup(); pci[4]=0xc2000004U; pci[1]=0x00100546U; pci[2]=0x08800100U;
     regs[0]=0x79498100; regs[0x7c/4]=0x017d7840;
-    ULONG samples[]={0x03a2,0x9441,0,0x1040,0,0x10,0x7949,0x794d};
+    ULONG samples[]={0x03a2,0x9441,0,0x1040,0,0x10,0x7969,0x7969,0,0,0,0,0x7969,0x796d};
     memcpy(phy_values,samples,sizeof samples);
 }
 int main(void) {
@@ -146,17 +160,17 @@ int main(void) {
     setup(); pci[4]=0xc2000008U; pci[5]=0xdeadbeefU; assert(MtsProbe(NULL,&r)==3 && maps==1 && lastBarHigh==0);
     setup(); pci[4]=0x00000004U; pci[5]=0; assert(MtsProbe(NULL,&r)==1 && maps==0 && lastBarValid==0);
     /* Hardware-like PHY read sequence. All observations still unmap and
-     * deliberately fail NDIS start; no writable PHY command exists. */
-    phy_setup(); assert(MtsProbe(NULL,&r)==3 && smi_calls==8 && smi_writes==16 && unmaps==1);
+     * deliberately fail NDIS start. Only the exact MMD zero write is allowed. */
+    phy_setup(); assert(MtsProbe(NULL,&r)==3 && smi_calls==14 && smi_writes==28 && data_writes==1 && unmaps==1);
     assert(phy_log[0][0]==0 && phy_log[0][2]==0x03a2 && phy_log[0][3]==0x9441 && phy_log[0][5]==0x1040);
-    assert(phy_log[1][2]==0x10 && phy_log[1][3]==0x7949 && phy_log[1][4]==0x794d);
+    assert(phy_log[1][2]==0x10 && phy_log[1][3]==0x7969 && phy_log[1][4]==0x7969);
     phy_setup(); regs[0]=0x4000; assert(MtsProbe(NULL,&r)==3 && smi_writes==0 && phy_log[0][0]==4);
     phy_setup(); regs[0]=~0U; assert(MtsProbe(NULL,&r)==3 && smi_writes==0 && phy_log[0][0]==3);
     phy_setup(); smi_mode=1; assert(MtsProbe(NULL,&r)==3 && smi_writes==1 && phy_log[0][0]==5);
     phy_setup(); smi_mode=2; assert(MtsProbe(NULL,&r)==3 && smi_writes==2 && sleeps==10 && phy_log[0][0]==6);
     phy_setup(); smi_mode=3; assert(MtsProbe(NULL,&r)==3 && smi_writes==2 && phy_log[0][0]==7);
     phy_setup(); smi_mode=4; assert(MtsProbe(NULL,&r)==3 && smi_writes==2 && phy_log[0][0]==3);
-    phy_setup(); smi_mode=5; assert(MtsProbe(NULL,&r)==3 && smi_writes==16 && sleeps==8 && phy_log[0][0]==0);
+    phy_setup(); smi_mode=5; assert(MtsProbe(NULL,&r)==3 && smi_writes==28 && sleeps==14 && phy_log[0][0]==0);
     phy_setup(); smi_mode=6; assert(MtsProbe(NULL,&r)==3 && smi_calls==6 && phy_log[0][0]==8);
     phy_setup(); phy_values[0]=0xffff; assert(MtsProbe(NULL,&r)==3 && smi_calls==2 && phy_log[0][0]==9);
     phy_setup(); phy_values[2]=1; assert(MtsProbe(NULL,&r)==3 && smi_calls==4 && phy_log[0][0]==10);
@@ -166,7 +180,17 @@ int main(void) {
     phy_setup(); test_irql=2; assert(MtsProbe(NULL,&r)==3 && smi_writes==0 && phy_log[0][0]==2);
     phy_setup(); regs[0x7c/4]=0; assert(MtsProbe(NULL,&r)==3 && smi_writes==0 && phy_log[0][0]==1);
     phy_setup(); ULONG v,last; assert(MtsMdioReadPhase((PUCHAR)regs,0x1e60,&v,&last)==11 && smi_writes==0);
-    puts("MTS probe tests: 38 passed");
+    /* M1b: one qualified write, readback, bounded wait and no engine writes. */
+    phy_setup(); assert(MtsProbe(NULL,&r)==3 && data_writes==1 && phy_log[2][0]==0 && phy_log[2][3]==0 && phy_log[2][4]==1 && phy_log[2][5]==0xb19 && phy_log[3][2]==0x796d);
+    phy_setup(); phy_values[5]=0; assert(MtsProbe(NULL,&r)==3 && data_writes==0 && smi_calls==12 && phy_log[2][0]==0 && phy_log[2][4]==0);
+    phy_setup(); phy_values[5]=0x11; assert(MtsProbe(NULL,&r)==3 && data_writes==0 && smi_calls==8 && phy_log[2][0]==12);
+    phy_setup(); phy_values[7]=0xffff; assert(MtsProbe(NULL,&r)==3 && data_writes==0 && smi_calls==8 && phy_log[2][0]==14);
+    phy_setup(); phy_values[11]=0x10; assert(MtsProbe(NULL,&r)==3 && data_writes==1 && smi_calls==12 && phy_log[2][0]==13 && link_waits==0);
+    phy_setup(); fail_write=1; assert(MtsProbe(NULL,&r)==3 && data_writes==1 && smi_calls==10 && phy_log[2][0]==6 && phy_log[2][4]==1 && sleeps==10);
+    phy_setup(); link_delay=999; phy_values[13]=0x7969; assert(MtsProbe(NULL,&r)==3 && data_writes==1 && link_waits==20 && phy_log[2][0]==0 && phy_log[2][5]==0xb18 && phy_log[3][2]==0x7969);
+    phy_setup(); phy_values[13]=0xffff; assert(MtsProbe(NULL,&r)==3 && data_writes==1 && phy_log[2][0]==14);
+    phy_setup(); phy_values[0]=0xffff; assert(MtsProbe(NULL,&r)==3 && stage_count[16]==0 && data_writes==0);
+    puts("MTS probe tests: 47 passed");
 }
 '''
 with tempfile.TemporaryDirectory(prefix="ps4-mts-probe-") as tmp:
