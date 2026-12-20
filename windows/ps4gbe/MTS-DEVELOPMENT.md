@@ -639,3 +639,60 @@ These observations do NOT establish bus-master quiescence or a DMA
 fence. No reset, PCI config write, rebase, resume or free is performed;
 the original common buffer and references stay retained for the boot.
 Automatic startup remains gated pending physical evidence.
+
+
+### M9 hardware qualification (2026-12-21 AEDT)
+
+Measured stop at 04:21:07 after 209309 TX submissions/completions and
+817041 good RX frames, 0 hardware drops. Stage 46 Fault=9 Active=0
+(intentional), stage 50 reason=0, no outstanding before or after,
+both controls zero, no pending samples, 8/8 stable. Stage 51 all 256
+TX descriptors idle, all 256 RX addresses intact, both paddings/raw
+guards clean, DMA retained. Stage 52 submitted=completed, stage 53
+status=0. NDIS reported Disconnected, zero packet/discard errors;
+received 1180372604 bytes and sent 155148696 bytes. This is an idle
+TX stop after substantial traffic, not proof of safe drain under
+continued TX, DMA isolation, FLR, memory release, or warm reboot.
+
+## M10 — one-shot automatic cold-boot qualification (M9 binaries unchanged)
+
+`net/Schedule-NextColdBoot.ps1` is optional and does not install or
+modify any driver, firmware, certificate or boot policy. Download it
+to the PS4 via USB if already disconnected. With M9 installed and
+the measured stop successfully completed in **this** Windows boot,
+run elevated:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\Schedule-NextColdBoot.ps1 -ConfirmColdBoot
+shutdown /s /t 0
+```
+
+Wait for the PS4 to be completely powered off, then power on manually.
+Do not use Restart, sleep or hybrid shutdown. The task cannot prove
+a physical cold boot. Windows Task Scheduler starts the one-shot
+action 30s after startup under SYSTEM; it disables itself before
+consuming the boot request, checks that the OS boot time changed,
+requires exact M9 owner/front and glue versions and root Code 10,
+then runs the existing volatile one-attempt arm sequence and restarts
+only the root NDIS frontend. It will not retry or reinstall anything.
+
+After login:
+
+```powershell
+Get-ItemProperty HKLM:\SOFTWARE\PS4MTS\NextBootTest
+Get-NetAdapter
+powershell -NoProfile -ExecutionPolicy Bypass -File .\Collect-MtsProbe.ps1 -Hours 1
+```
+
+Expected status Up, Detail Link: 1 Gbps; report stage 44 state 9 and
+stage 47 status 0. If failed, do not manually re-arm in this boot;
+collect the report and fully shut down. To cancel a pending test
+before shutdown or remove the disabled task afterward:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\Schedule-NextColdBoot.ps1 -Cancel
+```
+
+The scheduled payload is embedded, not loaded from a mutable file
+under a user directory. Permanent startup, active TX stop, actual
+warm reset, power management and DMA release are not qualified.
