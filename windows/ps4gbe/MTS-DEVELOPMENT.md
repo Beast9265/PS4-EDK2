@@ -1,10 +1,10 @@
-# Baikal MTS: live glue gate and offline packet rings (Ethernet 1.0.0.10, glue 1.0.0.2, M3b)
+# Baikal MTS: inherited ring register qualification (Ethernet 1.0.0.11, glue 1.0.0.2, M4a)
 This remains a diagnostic driver. **Expect Code 0, media disconnected. No live Ethernet traffic or DMA publication.** Use the existing authorized signing workflow or a dedicated test-mode Windows installation. Do not change the working firmware, GPU package or signing configuration.
 
 ## Test
 1. Keep the previous known-good test package and a recovery path. Extract the new Actions artifact.
-2. Run `ps4mtsglue/install.cmd` as administrator first; confirm that the glue function starts (Code 0). Do not proceed if Windows crashes or glue cannot start.
-3. Run `ps4gbe/install.cmd` as administrator. Confirm Ethernet 1.0.0.10, attach the Ethernet cable, and wait for the adapter to start. If Code 0, restart the Ethernet device once using its exact instance ID:
+2. Keep the known-good glue 1.0.0.2 if already installed and started. Otherwise run `ps4mtsglue/install.cmd` as administrator first; confirm that the glue function starts (Code 0). Do not proceed if Windows crashes or glue cannot start.
+3. Run `ps4gbe/install.cmd` as administrator. Confirm Ethernet 1.0.0.11, attach the Ethernet cable, and wait for the adapter to start. If Code 0, restart the Ethernet device once using its exact instance ID:
    `pnputil /restart-device "<Ethernet instance ID>"`
 4. From the extracted artifact root, in administrator PowerShell:
    `powershell -NoProfile -ExecutionPolicy Bypass -File .\Collect-MtsProbe.ps1`
@@ -249,6 +249,42 @@ The returned hardware report confirmed Code 0 and media disconnected, 256 MDLs/N
 
 Next hardware gate: verify stages 27–30, PnP restart and absence of bugchecks. Before publishing DMA, establish a reliable engine drain and halt/removal contract or equivalent containment. Do not use the Linux permanently retained DMA model as a Windows lifecycle contract.
 
+## Hardware result: M3b (Ethernet 1.0.0.10, glue 1.0.0.2, CUH-2002B)
+2026-12-21 01:03 AEDT: both device nodes started with Code 0. Stage 27
+interface status 0, enabled 1, generation 1, gate mapped 1. Stage 28
+status 0, one interface, version 1, ID 90db104d, gate 0, live flag 1.
+Stage 29 reason 0, 257 TX submissions/retirements, 128 RX accepted,
+128 synthetic CRC drops, ring-full refusal and revalidation both true.
+Stage 30 reason 0, TX/RX controls zero, 0x1018 mask restored, both
+inherited pointers stable. No active DMA was started.
+
+## M4a: inherited register sequence and idle transaction inventory
+- After the previously qualified glue/PHY/DMA/idle stop gates, locate the
+  standard PCIe capability using the bounded existing walker. Sample the
+  standard Device Status Transactions Pending bit eight times with 1 ms
+  nominal intervals, both before and after the inherited-ring test.
+- With both engines stopped, mask interrupts and replay the Linux MTS2
+  programming order (TX base/current, RX base/current), using **only the
+  already-inherited ring base values**, never an NDIS DMA allocation
+  address. Verify the current fields rebase to the same inherited base,
+  hold them stable across eight samples, and restore original cursors and
+  mask. Refuse on any unexpected state. No inherited RAM dereference,
+  no START/RESUME, interrupt ACK, PCI config write or new DMA publication.
+- Stage 31 reason 0 success; 1 precondition, 2 mask, 3 TX write/readback,
+  4 RX write/readback, 5 instability, 6 restoration, 7 mask restoration.
+  Remaining fields: original TX/RX cursor, rebased TX/RX cursor, restored
+  flags. Stage 32 phase 1 before / 2 after, reason 0 clear samples, 1
+  invalid capability/precondition, 2 failed read, 3 pending observed;
+  records PCIe offset, sample count, pending count, first/last status.
+  If qualification fails do not repeatedly retry; cold power cycle and
+  return to the known-good package. Intermediate mask/cursors can remain
+  changed if hardware fails readback.
+- Collector now inventories the device's read-only DMA remapping policy,
+  DeviceGuard capability and system ACPI table signatures (IVRS).
+  Do not alter the firmware, driver-signing, boot, graphics or global
+  IOMMU policies. Capability and idle pending observations are NOT an
+  active-DMA teardown guarantee.
+
 ## References and gates
 - https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ndis/nf-ndis-ndismgetbusdata
 - https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/working-with-guid-device-reset-interface-standard
@@ -259,4 +295,4 @@ Next hardware gate: verify stages 27–30, PnP restart and absence of bugchecks.
 The GPL-2.0 Windows driver uses documented hardware facts from the GPL-2.0
 Linux references above, with attribution. Linux has demonstrated traffic on
 its hardware, but its retained DMA model is not a Windows halt contract.
-M3b has mocked tests of ring ownership, packet bounds, idle stop and glue access revocation. Hardware results for M3b are pending. No DMA publication, MSI changes, offload activation or reset until the lifecycle safety gates pass.
+M4a adds mocked cases for register readback, pointer restoration, unexpected progress, PCIe pending and the integrated gated path. Hardware results for M4a are pending. No DMA publication, MSI changes, offload activation or reset until the lifecycle safety gates pass.
