@@ -20,6 +20,10 @@ $Fields = @{
     7 = @('ReadValidMask','BAR0','PCICommandStatus','PCIClassRevision','ResourceCount')
     8 = @('MAC14','MAC18','BaselineIssues')
     9 = @('BAR0Low','BAR0High','DecodedLow','DecodedHigh','DecodeValid')
+    10 = @('ConfigStatus','VendorDevice','PCICommandStatus','GlueBAR2','GlueBAR3','Bus','DeviceFunction')
+    11 = @('Reason','Status','RawCount','TranslatedCount','GateAddressLow','GateAddressHigh','GateValue')
+    12 = @('GlueStartStatus')
+    13 = @('SMI00','Control0C','Config30','Config74','Control78','ErrorControl9C','ConfigAC')
 }
 function Read-HexLE32([string]$Hex, [int]$At) {
     [Convert]::ToUInt32(($Hex.Substring($At+6,2) + $Hex.Substring($At+4,2) +
@@ -31,7 +35,7 @@ function Get-MtsRecord([string]$Hex) {
     for ($i=0; $i+16 -le $Hex.Length; $i+=2) {
         if ($Hex.Substring($i,8) -ine '3053544D') { continue }
         $stage = Read-HexLE32 $Hex ($i+8)
-        if ($stage -lt 1 -or $stage -gt 9) { continue }
+        if ($stage -lt 1 -or $stage -gt 13) { continue }
         $stage = [int]$stage
         $names = $Fields[$stage]
         if ($i+16+8*$names.Count -gt $Hex.Length) { continue }
@@ -55,6 +59,15 @@ function Format-MtsRecord($Record) {
             '  MAC link={0}, speed field={1} Mbps, full duplex={2} (not an NDIS link indication)' -f (($v -band 1) -ne 0),$speed,(($v -band 16) -ne 0)
         } else { '  MAC read returned all ones; link decode unavailable.' }
     }
+    if ($Record.Stage -eq 11) {
+        $why = $Record.Values.Reason
+        $reasonNames = @('read succeeded','PCI config read failed','identity/location/memory decode mismatch',
+                         'BAR2 decode mismatch','assigned resource mismatch','map failed','all-ones gate read')
+        if ($why -lt $reasonNames.Count) { '  Glue result: {0}' -f $reasonNames[$why] }
+        if ($why -eq 0) {
+            '  Ethernet gate zero={0}; read-only sample is NOT an ownership/lifetime guarantee for DMA.' -f ($Record.Values.GateValue -eq 0)
+        }
+    }
     if ($Record.Stage -eq 8) {
         $issues = $Record.Values.BaselineIssues
         if ($issues -eq 0) { '  Matches the Linux MAC/ring-control comparison, NOT proof of safe DMA or glue ownership.' }
@@ -71,10 +84,14 @@ if ($SelfTest) {
     $r = @(Get-MtsRecord '3053544D08000000010200000504030210000000')
     if ($r.Count -ne 1 -or $r[0].Values.BaselineIssues -ne 16) { throw 'stage 8 decode failed' }
     if (@(Get-MtsRecord '3053544D03000000').Count -ne 0) { throw 'truncated record accepted' }
-    if (@(Get-MtsRecord '3053544D0A00000000000000').Count -ne 0) { throw 'unknown stage accepted' }
+    if (@(Get-MtsRecord '3053544D0E00000000000000').Count -ne 0) { throw 'unknown stage accepted' }
     $r = @(Get-MtsRecord '3053544D09000000040000C200000000000000C20000000001000000')
     if ($r.Count -ne 1 -or $r[0].Stage -ne 9 -or $r[0].Values.BAR0Low -ne 3254779908 -or $r[0].Values.DecodeValid -ne 1) { throw 'stage 9 decode failed' }
-    'MTS collector decode tests: 5 passed'
+    $r = @(Get-MtsRecord '3053544D0B00000000000000000000000300000003000000500491C80000000000000000')
+    if ($r.Count -ne 1 -or $r[0].Stage -ne 11 -or $r[0].Values.RawCount -ne 3 -or $r[0].Values.GateValue -ne 0) { throw 'stage 11 decode failed' }
+    $r = @(Get-MtsRecord '3053544D0D00000001000000020000000300000004000000050000000600000007000000')
+    if ($r.Count -ne 1 -or $r[0].Stage -ne 13 -or $r[0].Values.ConfigAC -ne 7) { throw 'stage 13 decode failed' }
+    'MTS collector decode tests: 7 passed'
     return
 }
 & {
@@ -125,6 +142,6 @@ if ($SelfTest) {
     } catch { 'Event query failed: ' + $_.Exception.Message }
     if ($found -eq 0) { 'No MTS marker found. Check that the intended INF version installed and the driver actually attempted to start.' }
     ''
-    'Note: no register writes, driver restarts, config changes or mapping of the glue device were performed by this collector.'
+    'Note: this collector itself only reads PnP and System event data. A separately installed glue diagnostic driver performs the bounded gate read during PnP start.'
 } | Out-String -Width 240 | Tee-Object -FilePath $OutFile
 "Saved $OutFile"
