@@ -1,4 +1,4 @@
-# Baikal MTS: M5 experimental TX-only probe (1.0.0.12)
+# Baikal MTS: M5 experimental TX-only probe (1.0.0.13)
 The known-good NDIS Ethernet 1.0.0.11 and glue 1.0.0.2 remain unchanged.
 M5 adds a separate System-class WDM diagnostic driver bound to the same
 exact Ethernet PCI function. It temporarily replaces the NDIS device;
@@ -29,19 +29,15 @@ Neither FLR nor supported bus reset types were observed earlier.
    filter `eth.type == 0x88b5`, or Linux tcpdump ether proto 0x88b5.
    The one synthetic Ethernet broadcast frame has EtherType 0x88b5
    and payload PS4-MTS-TX-01. No IP traffic.
-4. From administrator PowerShell, guard against the wrong driver:
-   ```powershell
-   $d = @(Get-PnpDevice -PresentOnly | Where-Object InstanceId -like 'PCI\VEN_104D&DEV_90D8&SUBSYS_90DF104D&REV_00*')
-   if ($d.Count -ne 1 -or $d[0].Status -ne 'OK') { throw 'TX diagnostic device not ready' }
-   $svc = (Get-PnpDeviceProperty -InstanceId $d[0].InstanceId -KeyName DEVPKEY_Device_Service).Data
-   if ($svc -ne 'ps4mtstxprobe') { throw 'Wrong driver; do not arm' }
-   reg.exe add 'HKLM\SYSTEM\CurrentControlSet\Services\ps4mtstxprobe\Parameters' /v RunTxOnce /t REG_DWORD /d 1 /f
-   if ($LASTEXITCODE -ne 0) { throw 'Arm failed' }
-   pnputil /restart-device "$($d[0].InstanceId)"
-   ```
+4. Run from administrator PowerShell (once per boot):
+   `powershell -NoProfile -ExecutionPolicy Bypass -File .\ps4mtstxprobe\Arm-TxOnce.ps1`
+   The script verifies driver identity and glue status, uses an explicitly
+   volatile key, restarts the diagnostic and disarms in finally. It does not
+   arm the NDIS package. A cold reboot removes the volatile key even if
+   Windows crashes before the driver consumes it.
 5. Collect the report from the artifact root:
    `powershell -NoProfile -ExecutionPolicy Bypass -File .\Collect-MtsProbe.ps1 -Hours 1`.
-   If Windows crashes, reboot only to collect crash/boot report; the arm is
+   If Windows crashes, reboot only to collect crash/boot report; the volatile arm is
    consumed before all hardware writes, but no firmware reset guarantee
    is supplied. Do not rearm in the same boot.
 6. If publication happened (stage 34 Published=1 or stage 37 then crash),
@@ -65,7 +61,7 @@ Neither FLR nor supported bus reset types were observed earlier.
   Exact PCI identity, location, BAR raw/translated resource, link,
   baseline, gate and BME checked without PCI config writes. No
   publication if arm zero, invalid state, no DMA adapter or out-of-range
-  DMA address. The one-shot registry value is reset and flushed before
+  DMA address. The volatile one-shot registry value is reset before
   MMIO access. No user-mode IOCTL. No arbitrary data frames.
 - All 256 TX descriptors initially CPU-owned. With inherited RX
   untouched, mask and rebase TX only; start TX and make descriptor
@@ -396,4 +392,4 @@ inherited pointers stable. No active DMA was started.
 The GPL-2.0 Windows driver uses documented hardware facts from the GPL-2.0
 Linux references above, with attribution. Linux has demonstrated traffic on
 its hardware, but its retained DMA model is not a Windows halt contract.
-M4a adds mocked cases for register readback, pointer restoration, unexpected progress, PCIe pending and the integrated gated path. Hardware results for M4a are pending. No DMA publication, MSI changes, offload activation or reset until the lifecycle safety gates pass.
+M4a adds mocked cases for register readback, pointer restoration, unexpected progress, PCIe pending and the integrated gated path. M4a hardware results passed as recorded above. No DMA publication, MSI changes, offload activation or reset until the lifecycle safety gates pass.
