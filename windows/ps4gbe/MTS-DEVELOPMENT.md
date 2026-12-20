@@ -1,5 +1,7 @@
-# Baikal MTS: observation build (Ethernet 1.0.0.4, glue 1.0.0.1, M1 preparation)
-These are still read-only hardware probes, not a working network adapter.
+# Baikal MTS: observation build (Ethernet 1.0.0.5, glue 1.0.0.1, M1a PHY observation)
+These are still diagnostic probes, not a working network adapter. Ethernet
+1.0.0.5 performs fixed MDIO read transactions (SMI command writes, no PHY
+data writes); the glue driver remains read-only.
 **Code 10 is expected.** Use a dedicated test-mode Windows installation or
 the existing authorized CKS signing process; this branch does not change signing policy.
 
@@ -10,7 +12,7 @@ the existing authorized CKS signing process; this branch does not change signing
    Verify that the system stays responsive and read its PnP status before
    installing the Ethernet package via `ps4gbe/install.cmd`. (The glue is
    a newly implemented system function driver, so keep a recovery path.)
-   Confirm Ethernet DriverVer 1.0.0.4 and connect the cable.
+   Confirm Ethernet DriverVer 1.0.0.5 and connect the cable.
 3. Wait a few seconds, run PowerShell as administrator in the extracted
    artifact directory, and run:
    `powershell -NoProfile -ExecutionPolicy Bypass -File .\Collect-MtsProbe.ps1`
@@ -41,9 +43,20 @@ stages 1–4 retain their formats. 1.0.0.2 adds:
 - 12 (glue): failed PnP start NTSTATUS.
 - 13 (Ethernet 1.0.0.4): raw SMI port and MAC/control words 0c,30,74,78,9c,ac.
   The SMI port is read only, without issuing MDIO commands.
+- 14 (Ethernet 1.0.0.5): MDIO result, last attempted step, PHY ID2/ID3,
+  current page, BMCR, last raw SMI word.
+- 15: MDIO result/step, native Clause 45 MMD30:0147 (read, not cleared),
+  first/second BMSR, MAC04 after all successful transactions, last SMI.
+  Unknown/unread values use 0xffffffff. Steps 1/2 ID, 3 page, 4 BMCR,
+  5 MMD address, 6 MMD read/reread, 7/8 BMSR. Nonzero reason aborts
+  further SMI commands. Only the exact hardware-backed idle baseline
+  (BAR, PCI command/class, clock, MAC/filter/mask, TX/RX controls) allows
+  the transaction sequence, with an additional IRQL and control check.
 Registers are sampled individually; this is not an atomic snapshot.
-No new state is published. No MMIO/PCI writes, MDIO transactions, DMA allocation,
-IRQ registration, hardcoded glue mapping, or Sky2 reset from the Baikal path.
+No PHY configuration, MAC control, PCI or glue writes, DMA allocation,
+IRQ registration, hardcoded glue mapping or Sky2 reset from Baikal.
+Only W1C SMI completion and the fixed PHY0 read/address commands are issued.
+The PHY shutdown residue is never cleared in this build.
 
 ## Hardware result: CUH-2002B, 2026-12-20
 Version 1.0.0.2 installed and returned Code 10. NDIS stages 7 and 1 showed
@@ -87,10 +100,25 @@ exact loader routine is not confirmed. The existing miniport CRT source
 documents the same LLVM/MSVC function-override metadata problem.
 Glue 1.0.0.1 reuses that local CRT, removes libcntpr from its link, retains
 /GS and GsDriverEntry, and validates both final native PE images in CI.
-The original hardware probe code is unchanged; the gate has not been
-measured yet. On the PS4, disable/remove the old glue package before
+The 1.0.0.1 hardware probe code was unchanged. On the PS4, disable/remove the old glue package before
 testing the replacement and keep a recovery path. Do not reinstall the
 1.0.0.0 image. No change to the firmware, GPU or production signing.
+
+## Hardware result: glue 1.0.0.1 + Ethernet 1.0.0.4
+On CUH-2002B, glue 1.0.0.1 started without a crash, PnP problem code 0.
+Stages 10/11 confirm identity 104D:90DB, PCI command/status 0x00100546,
+BAR2 0xc8800004 upper zero, 7 raw and translated descriptors, gate
+physical 0xc8910450, value 0. Latest Ethernet stages 3/8/13 show MAC04
+0x00000b18, MAC08 0x0f597c00, filter 0x85, controls zero, mask 0x1018,
+valid inherited MAC, baseline issues zero, SMI00 0x79498100. MAC link
+bit remains down; speed/duplex fields alone do not establish carrier.
+Inherited TX/RX ring bases are unchanged; current pointers vary by boot.
+This closes the glue observation milestone, **not** the ownership contract
+for DMA. Version 1.0.0.5 qualifies PHY0: read IDs, page and BMCR, and only
+if expected (03a2:9441, page 0, BMCR 1040) read MMD30:0147 via native
+address/read phases then BMSR twice. No PHY setting writes, no data-plane
+publication. No glue reinstall required. Prefer cold boot/cable attached;
+if baseline rejected, collect the report rather than forcing writes.
 
 ## References and gates
 - https://github.com/meerzulee/linux-psx/blob/HEAD/docs/ETHERNET.md
