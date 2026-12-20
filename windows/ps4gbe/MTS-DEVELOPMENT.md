@@ -509,3 +509,47 @@ has an unarmed physical owner and the installed frontend may show Code 10
 until arm and frontend restart; that is not hardware failure.
 Do not re-arm, change glue, suspend, hibernate, hot-remove, restart the
 physical device or install another physical driver while DMA is published.
+
+
+
+## M8 — performance pass 1: batched native datapath (1.0.0.16)
+
+M7 1.0.0.15 worked on the PS4 Slim: NDIS Ethernet Up 1 Gb/s full
+duplex, real DHCP lease 192.168.1.178/24 from the router, IPv6
+addresses. Report collected 2026-12-21 03:31:30 AEDT: 325,929,805 RX
+bytes, 69,407,578 TX bytes, 226,593 received frames and 151,092 sent
+frames, no reported NDIS errors/discards, stage 45 fault 0, active 1.
+User reported about 130 Mbps vs ~960 Mbps on their normal PC.
+One-shot TX/RX and M7 are known recovery packages. The throughput
+comparison's direction and test path are not yet known.
+
+M8 keeps the existing M7 hardware configuration, fixed DMA pool and
+boot-lifetime retention, PnP/power/fault policy, PHY, glue and signing.
+The versioned kernel-only batch exchange ABI v2 replaces the three
+per-packet requests with one bounded TX/RX/status operation. Submit
+up to 32 frames and allow a maximum of 128 outstanding TX descriptors
+within the same 256-slot ring; retire only the consecutive validated
+COWN/writeback prefix. Kick TX once per submitted batch and RX once
+per poll. RX examines up to 32 descriptors and returns a compact batch
+of copied frames. The NDIS miniport uses 32 independent, preallocated
+CPU-side NBL/MDL pairs and one synchronous RESOURCES indication per
+batch; none of that memory is a hardware DMA target. The bounded NBL
+queue and worker-owned job and frame ledgers preserve multi-NB NBLs,
+actual retirement before send completion, pause flush and halt join.
+Pause/fault only release NDIS-side CPU ownership. An old generation's
+pending copies must retire before a reconnected frontend submits.
+Active and short post-activity polls have no sleep; idle polling waits
+with a finite empty-poll budget. No checksum/LSO, interrupts, jumbo
+frames, VLAN, or additional hardware registers are introduced.
+
+Stage 49 reports exchange count, TX/RX batch counts, TX outstanding
+high-water mark, maximum RX batch, full RX budgets and empty polls.
+Host tests exercise 2523 TX/600 RX, 128 outstanding full window, FIFO
+prefix, ring/counter wrap, padding/length/address/timeout checks and
+the actual frontend ledger for multi-NB, partial retire, pause and error.
+This is a throughput experiment, not a claim of gigabit payload speed.
+Retest both upload and download on the same LAN/test endpoints; record
+the M7 baseline and M8 results, preferably wired peer iperf3. Capture
+the new collector report. Only install after full cold shutdown from
+M7, with the same M7 install/arm/install sequence but both drivers at
+1.0.0.16. M7 ABI v1 and M8 ABI v2 intentionally refuse to mix.
